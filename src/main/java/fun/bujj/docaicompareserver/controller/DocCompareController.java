@@ -1,10 +1,12 @@
 package fun.bujj.docaicompareserver.controller;
 
-import fun.bujj.docaicompareserver.model.vo.DocCompareResponse;
-import fun.bujj.docaicompareserver.model.dto.StreamEvent;
+import fun.bujj.docaicompareserver.model.dto.StreamEventDTO;
+import fun.bujj.docaicompareserver.model.vo.DocCompareResponseVO;
+import fun.bujj.docaicompareserver.model.vo.Result;
 import fun.bujj.docaicompareserver.service.DocCompareService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.io.ByteArrayResource;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -14,6 +16,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 import reactor.core.publisher.Flux;
 
+import java.io.IOException;
 
 @Slf4j
 @RestController
@@ -24,33 +27,54 @@ public class DocCompareController {
     private final DocCompareService docCompareService;
 
     /**
-     * 对比两个上传的文件
-     * POST /api/doc-compare/upload
+     * 模式 1: 同步文件对比
+     * 返回统一的 Result<T> 包装结构
      */
-    @PostMapping("/upload")
-    public ResponseEntity<DocCompareResponse> compareFiles(
+    @PostMapping("/sync")
+    public Result<DocCompareResponseVO> compareFilesSync(
             @RequestParam("fileA") MultipartFile fileA,
             @RequestParam("fileB") MultipartFile fileB) {
 
+        // 1. 基础校验
         if (fileA.isEmpty() || fileB.isEmpty()) {
-            return ResponseEntity.badRequest().build();
+            return Result.error("对比文件不能为空");
         }
 
-        // MultipartFile 可以直接转为 Resource 接口的实现类
-        DocCompareResponse response = docCompareService.compare(
-                fileA.getResource(),
-                fileB.getResource()
-        );
+        try {
+            // 2. 【安全处理】将文件流读入内存，防止 Service 异步处理时 InputStream 被意外关闭
+            // 使用匿名内部类重写 getFilename，确保 Service 能获取到原始文件名
+            ByteArrayResource resourceA = new ByteArrayResource(fileA.getBytes()) {
+                @Override
+                public String getFilename() { return fileA.getOriginalFilename(); }
+            };
+            ByteArrayResource resourceB = new ByteArrayResource(fileB.getBytes()) {
+                @Override
+                public String getFilename() { return fileB.getOriginalFilename(); }
+            };
 
-        return ResponseEntity.ok(response);
+            // 3. 调用 Service (注意：Service 的参数类型应该是 Resource)
+            DocCompareResponseVO response = docCompareService.compare(resourceA, resourceB);
+
+//            DocCompareResponseVO response=null;   //测试,避免浪费token
+
+            // 4. 返回标准 VO
+            return Result.success(response);
+
+        } catch (IOException e) {
+            log.error("文件读取失败", e);
+            return Result.error("文件读取失败: " + e.getMessage());
+        } catch (Exception e) {
+            log.error("对比服务异常", e);
+            return Result.error("对比服务异常: " + e.getMessage());
+        }
     }
 
     /**
-     * 功能 2: 流式文件对比 (SSE 接口)
-     * 核心逻辑：上传文件 -> 转 Resource -> 异步 Flux 推送
+     * 模式 2: 流式文件对比 (SSE)
+     * 注意：SSE 接口通常直接返回 Flux，不需要包裹 Result，因为它是持续推送的数据流
      */
     @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public ResponseEntity<Flux<StreamEvent>> compareFilesStream(
+    public ResponseEntity<Flux<StreamEventDTO>> compareFilesStream(
             @RequestParam("fileA") MultipartFile fileA,
             @RequestParam("fileB") MultipartFile fileB) {
 
@@ -62,27 +86,31 @@ public class DocCompareController {
 
         log.info("收到流式对比请求: A={}, B={}", fileA.getOriginalFilename(), fileB.getOriginalFilename());
 
-        // 2. 调用 Service 获取流
-        // 注意：MultipartFile.getResource() 会返回一个基于内存或临时文件的 InputStreamResource
-        // 这一步非常快，真正的耗时逻辑已经在 Service 的 CompletableFuture.runAsync 中异步化了
-        Flux<StreamEvent> eventFlux = docCompareService.compareStream(
-                fileA.getResource(),
-                fileB.getResource()
-        );
+        try {
+            // 2. 【安全处理】同样转为 ByteArrayResource
+            ByteArrayResource resourceA = new ByteArrayResource(fileA.getBytes()) {
+                @Override
+                public String getFilename() { return fileA.getOriginalFilename(); }
+            };
+            ByteArrayResource resourceB = new ByteArrayResource(fileB.getBytes()) {
+                @Override
+                public String getFilename() { return fileB.getOriginalFilename(); }
+            };
 
-        // 3. 返回响应，强制设置 Headers 防止 Nginx/浏览器 缓冲
-        return ResponseEntity.ok()
-                // 【关键】告诉 Nginx/代理服务器不要缓冲数据，立刻发给前端
-                .header("X-Accel-Buffering", "no")
-                // 禁止浏览器缓存
-                .header("Cache-Control", "no-cache")
-                // 保持长连接
-                .header("Connection", "keep-alive")
-                // 指定内容类型为 text/event-stream
-                .contentType(MediaType.TEXT_EVENT_STREAM)
-                .body(eventFlux);
+            // 3. 获取事件流
+            Flux<StreamEventDTO> eventFlux = docCompareService.compareStream(resourceA, resourceB);
+
+            // 4. 返回 SSE 响应 (设置 Headers 防止 Nginx 缓存)
+            return ResponseEntity.ok()
+                    .header("X-Accel-Buffering", "no")
+                    .header("Cache-Control", "no-cache")
+                    .header("Connection", "keep-alive")
+                    .contentType(MediaType.TEXT_EVENT_STREAM)
+                    .body(eventFlux);
+
+        } catch (IOException e) {
+            log.error("流式对比初始化失败", e);
+            return ResponseEntity.internalServerError().body(Flux.error(new RuntimeException("文件读取失败")));
+        }
     }
-
-
-
 }

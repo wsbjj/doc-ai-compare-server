@@ -5,10 +5,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
-import fun.bujj.docaicompareserver.model.dto.AiComparisonResult;
-import fun.bujj.docaicompareserver.model.dto.StreamEvent;
-import fun.bujj.docaicompareserver.model.vo.ComparisonSummary;
-import fun.bujj.docaicompareserver.model.vo.DocCompareResponse;
+import fun.bujj.docaicompareserver.model.dto.AiComparisonResultDTO;
+import fun.bujj.docaicompareserver.model.dto.StreamEventDTO;
+import fun.bujj.docaicompareserver.model.vo.ComparisonSummaryVO;
+import fun.bujj.docaicompareserver.model.vo.DocCompareResponseVO;
 import fun.bujj.docaicompareserver.utils.DocumentLoaderUtils;
 import fun.bujj.docaicompareserver.utils.TextUtils;
 import fun.bujj.docaicompareserver.utils.VectorMathUtils;
@@ -50,7 +50,7 @@ public class DocCompareService {
      * 【普通同步接口】核心入口：对比两个资源文件
      * (保留旧接口，以防需要一次性返回)
      */
-    public DocCompareResponse compare(Resource resourceA, Resource resourceB) {
+    public DocCompareResponseVO compare(Resource resourceA, Resource resourceB) {
         // 1. 读取并分片
         List<Document> chunksA = DocumentLoaderUtils.loadAndSplit(resourceA);
         List<Document> chunksB = DocumentLoaderUtils.loadAndSplit(resourceB);
@@ -72,10 +72,10 @@ public class DocCompareService {
         allPairs.sort(Comparator.comparingDouble(SegmentPair::vectorScore).reversed());
 
         // 6. 分批 AI 分析
-        List<DocCompareResponse.SegmentAnalysis> analysisResults = batchAnalyzeWithAi(allPairs);
+        List<DocCompareResponseVO.SegmentAnalysis> analysisResults = batchAnalyzeWithAi(allPairs);
 
         // 7. 封装返回
-        return DocCompareResponse.builder()
+        return DocCompareResponseVO.builder()
                 .globalVectorSimilarity(globalScore * 100)
                 .totalSimilarSegments(allPairs.size())
                 .details(analysisResults)
@@ -86,24 +86,24 @@ public class DocCompareService {
      * 【流式处理接口】核心入口
      * 立即返回 Flux，后台异步线程处理业务逻辑，实现真正的流式响应
      */
-    public Flux<StreamEvent> compareStream(Resource resourceA, Resource resourceB) {
+    public Flux<StreamEventDTO> compareStream(Resource resourceA, Resource resourceB) {
         // 使用 Flux.create 创建手动推送的流
-        return Flux.<StreamEvent>create(sink -> {
+        return Flux.<StreamEventDTO>create(sink -> {
 
             // 【非常重要】启动异步线程处理，避免阻塞 Controller 的主线程
             CompletableFuture.runAsync(() -> {
                 try {
                     // 1. 发送初始状态事件
-                    sink.next(new StreamEvent("INFO", "正在解析文档内容..."));
+                    sink.next(new StreamEventDTO("INFO", "正在解析文档内容..."));
                     log.info("异步线程开始处理流式对比...");
 
                     // 2. 读取与分片 (耗时操作)
                     List<Document> chunksA = DocumentLoaderUtils.loadAndSplit(resourceA);
                     List<Document> chunksB = DocumentLoaderUtils.loadAndSplit(resourceB);
-                    sink.next(new StreamEvent("INFO", String.format("文档解析完成，共切分为 A:%d / B:%d 个片段", chunksA.size(), chunksB.size())));
+                    sink.next(new StreamEventDTO("INFO", String.format("文档解析完成，共切分为 A:%d / B:%d 个片段", chunksA.size(), chunksB.size())));
 
                     // 3. 向量化 (耗时操作)
-                    sink.next(new StreamEvent("INFO", "正在进行向量化计算..."));
+                    sink.next(new StreamEventDTO("INFO", "正在进行向量化计算..."));
                     List<float[]> vectorsA = embedDocuments(chunksA);
                     List<float[]> vectorsB = embedDocuments(chunksB);
 
@@ -116,22 +116,22 @@ public class DocCompareService {
                     allPairs.sort(Comparator.comparingDouble(SegmentPair::vectorScore).reversed());
 
                     // --- 【推送第一条数据事件】：统计概览 (SUMMARY) ---
-                    ComparisonSummary summary = ComparisonSummary.builder()
+                    ComparisonSummaryVO summary = ComparisonSummaryVO.builder()
                             .globalVectorSimilarity(globalScore * 100)
                             .totalSimilarSegments(allPairs.size())
                             .build();
-                    sink.next(new StreamEvent("SUMMARY", summary));
-                    sink.next(new StreamEvent("INFO", String.format("发现 %d 组相似片段，开始 AI 深度分析...", allPairs.size())));
+                    sink.next(new StreamEventDTO("SUMMARY", summary));
+                    sink.next(new StreamEventDTO("INFO", String.format("发现 %d 组相似片段，开始 AI 深度分析...", allPairs.size())));
 
                     // 5. 分批 AI 分析并【逐批推送】 (最耗时步骤)
                     if (!allPairs.isEmpty()) {
                         streamBatchAnalyze(allPairs, sink);
                     } else {
-                        sink.next(new StreamEvent("INFO", "未发现足够相似的片段，无需 AI 介入。"));
+                        sink.next(new StreamEventDTO("INFO", "未发现足够相似的片段，无需 AI 介入。"));
                     }
 
                     // 6. 结束流
-                    sink.next(new StreamEvent("DONE", "对比流程结束"));
+                    sink.next(new StreamEventDTO("DONE", "对比流程结束"));
                     sink.complete(); // 关闭流
 
                 } catch (Exception e) {
@@ -179,31 +179,31 @@ public class DocCompareService {
     /**
      * 【流式专用】分批调用 AI，每处理完一批，就向 sink 推送一次数据
      */
-    private void streamBatchAnalyze(List<SegmentPair> allPairs, reactor.core.publisher.FluxSink<StreamEvent> sink) {
+    private void streamBatchAnalyze(List<SegmentPair> allPairs, reactor.core.publisher.FluxSink<StreamEventDTO> sink) {
         int totalSize = allPairs.size();
         int totalBatches = (int) Math.ceil((double) totalSize / BATCH_SIZE);
 
         for (int i = 0; i < totalSize; i += BATCH_SIZE) {
             int currentBatch = (i / BATCH_SIZE) + 1;
             // 通知前端进度
-            sink.next(new StreamEvent("INFO", String.format("正在进行 AI 分析: 第 %d/%d 批...", currentBatch, totalBatches)));
+            sink.next(new StreamEventDTO("INFO", String.format("正在进行 AI 分析: 第 %d/%d 批...", currentBatch, totalBatches)));
 
             int end = Math.min(i + BATCH_SIZE, totalSize);
             List<SegmentPair> batchPairs = allPairs.subList(i, end);
 
             try {
                 // 调用 AI (这是最耗时的一步)
-                List<AiComparisonResult> batchAiResults = callAiForBatch(batchPairs);
+                List<AiComparisonResultDTO> batchAiResults = callAiForBatch(batchPairs);
 
                 if (batchAiResults != null) {
-                    for (AiComparisonResult aiRes : batchAiResults) {
+                    for (AiComparisonResultDTO aiRes : batchAiResults) {
                         int localIndex = aiRes.getIndex() - 1;
                         // 校验索引防止 AI 幻觉越界
                         if (localIndex >= 0 && localIndex < batchPairs.size()) {
                             SegmentPair pair = batchPairs.get(localIndex);
 
                             // 构建 VO 对象
-                            DocCompareResponse.SegmentAnalysis analysisVO = DocCompareResponse.SegmentAnalysis.builder()
+                            DocCompareResponseVO.SegmentAnalysis analysisVO = DocCompareResponseVO.SegmentAnalysis.builder()
                                     .id(i + localIndex + 1) // 全局 ID
                                     .vectorScore(pair.vectorScore() * 100)
                                     .aiScore(aiRes.getSimilarityScore())
@@ -216,13 +216,13 @@ public class DocCompareService {
 
                             // --- 【推送数据事件】：单条详情 (DETAIL) ---
                             // 只要 AI 处理完，前端立刻就能收到这一条
-                            sink.next(new StreamEvent("DETAIL", analysisVO));
+                            sink.next(new StreamEventDTO("DETAIL", analysisVO));
                         }
                     }
                 }
             } catch (Exception e) {
                 log.error("第 {} 批次流式分析失败", currentBatch, e);
-                sink.next(new StreamEvent("INFO", String.format("⚠️ 第 %d 批次 AI 分析失败，跳过...", currentBatch)));
+                sink.next(new StreamEventDTO("INFO", String.format("⚠️ 第 %d 批次 AI 分析失败，跳过...", currentBatch)));
                 // 不抛出异常，继续处理下一批
             }
         }
@@ -231,8 +231,8 @@ public class DocCompareService {
     /**
      * 【同步专用】一次性返回所有 AI 分析结果
      */
-    private List<DocCompareResponse.SegmentAnalysis> batchAnalyzeWithAi(List<SegmentPair> allPairs) {
-        List<DocCompareResponse.SegmentAnalysis> finalResults = new ArrayList<>();
+    private List<DocCompareResponseVO.SegmentAnalysis> batchAnalyzeWithAi(List<SegmentPair> allPairs) {
+        List<DocCompareResponseVO.SegmentAnalysis> finalResults = new ArrayList<>();
         int totalSize = allPairs.size();
         if (totalSize == 0) return finalResults;
 
@@ -242,13 +242,13 @@ public class DocCompareService {
             int end = Math.min(i + BATCH_SIZE, totalSize);
             List<SegmentPair> batchPairs = allPairs.subList(i, end);
             try {
-                List<AiComparisonResult> batchAiResults = callAiForBatch(batchPairs);
+                List<AiComparisonResultDTO> batchAiResults = callAiForBatch(batchPairs);
                 if (batchAiResults != null) {
-                    for (AiComparisonResult aiRes : batchAiResults) {
+                    for (AiComparisonResultDTO aiRes : batchAiResults) {
                         int localIndex = aiRes.getIndex() - 1;
                         if (localIndex >= 0 && localIndex < batchPairs.size()) {
                             SegmentPair pair = batchPairs.get(localIndex);
-                            finalResults.add(DocCompareResponse.SegmentAnalysis.builder()
+                            finalResults.add(DocCompareResponseVO.SegmentAnalysis.builder()
                                     .id(i + localIndex + 1)
                                     .vectorScore(pair.vectorScore() * 100)
                                     .aiScore(aiRes.getSimilarityScore())
@@ -271,7 +271,7 @@ public class DocCompareService {
     /**
      * 核心方法：构造 Prompt 并调用 AI
      */
-    private List<AiComparisonResult> callAiForBatch(List<SegmentPair> batchPairs) {
+    private List<AiComparisonResultDTO> callAiForBatch(List<SegmentPair> batchPairs) {
         StringBuilder context = new StringBuilder();
         for (int k = 0; k < batchPairs.size(); k++) {
             context.append(String.format("""
@@ -283,7 +283,7 @@ public class DocCompareService {
                     TextUtils.limitText(batchPairs.get(k).textB(), 300)));
         }
 
-        BeanOutputConverter<List<AiComparisonResult>> converter =
+        BeanOutputConverter<List<AiComparisonResultDTO>> converter =
                 new BeanOutputConverter<>(new ParameterizedTypeReference<>() {});
 
         String promptText = """
@@ -350,7 +350,7 @@ public class DocCompareService {
     /**
      * 【容错】配置一个“宽容”的 ObjectMapper 来解析不规范的 JSON
      */
-    private List<AiComparisonResult> parseJsonLeniently(String raw) throws Exception {
+    private List<AiComparisonResultDTO> parseJsonLeniently(String raw) throws Exception {
         String jsonString = extractJsonArray(raw);
         ObjectMapper lenientMapper = JsonMapper.builder()
                 .enable(JsonReadFeature.ALLOW_UNQUOTED_FIELD_NAMES) // 允许无引号字段
@@ -359,7 +359,7 @@ public class DocCompareService {
                 .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
                 .build();
 
-        return lenientMapper.readValue(jsonString, new TypeReference<List<AiComparisonResult>>() {});
+        return lenientMapper.readValue(jsonString, new TypeReference<List<AiComparisonResultDTO>>() {});
     }
 
     /**

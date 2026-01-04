@@ -1,13 +1,8 @@
 package fun.bujj.docaicompareserver.service;
 
-import fun.bujj.docaicompareserver.model.vo.DocCompareResponse;
-import fun.bujj.docaicompareserver.utils.TextMatcherUtils; // 引入新工具类
 import lombok.extern.slf4j.Slf4j;
 import org.apache.poi.hwpf.HWPFDocument;
 import org.apache.poi.hwpf.converter.WordToHtmlConverter;
-import org.jsoup.Jsoup;
-import org.jsoup.nodes.Document;
-import org.jsoup.nodes.Element;
 import org.springframework.stereotype.Service;
 
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -18,8 +13,6 @@ import javax.xml.transform.dom.DOMSource;
 import javax.xml.transform.stream.StreamResult;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.util.ArrayList;
-import java.util.List;
 
 @Slf4j
 @Service
@@ -58,7 +51,7 @@ public class DocPreviewService {
 //    /**
 //     * 核心高亮逻辑：分片匹配
 //     */
-//    public String highlightHtml(String originalHtml, List<DocCompareResponse.SegmentAnalysis> segments, String type) {
+//    public String highlightHtml(String originalHtml, List<DocCompareResponseVO.SegmentAnalysis> segments, String type) {
 //        if (segments == null || segments.isEmpty()) return originalHtml;
 //
 //        // 1. 解析 HTML
@@ -69,7 +62,7 @@ public class DocPreviewService {
 //        // 2. 准备所有的高亮任务 (Tasks)
 //        List<TextMatcherUtils.HighlightTask> allTasks = new ArrayList<>();
 //
-//        for (DocCompareResponse.SegmentAnalysis item : segments) {
+//        for (DocCompareResponseVO.SegmentAnalysis item : segments) {
 //            String targetText = "A".equals(type) ? item.getTextA() : item.getTextB();
 //            if (targetText == null || targetText.length() < 2) continue;
 //

@@ -8,7 +8,7 @@ import java.util.List;
 
 @Data
 @Builder
-public class DocCompareResponse {
+public class DocCompareResponseVO {
     // 宏观向量相似度 (全文平均)
     private double globalVectorSimilarity;
 

@@ -1,8 +1,6 @@
 package fun.bujj.docaicompareserver;
 
-import com.fasterxml.jackson.annotation.JsonProperty;
-import lombok.Data;
-import lombok.NoArgsConstructor;
+import fun.bujj.docaicompareserver.model.dto.AiComparisonResultDTO;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.prompt.Prompt;
@@ -16,7 +14,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.core.io.FileSystemResource;
-import fun.bujj.docaicompareserver.model.dto.AiComparisonResult;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -155,8 +152,8 @@ public class DocCompareBusinessTest {
         }
 
         // 2. 定义输出解析器
-        BeanOutputConverter<List<AiComparisonResult>> converter =
-                new BeanOutputConverter<>(new ParameterizedTypeReference<List<AiComparisonResult>>() {});
+        BeanOutputConverter<List<AiComparisonResultDTO>> converter =
+                new BeanOutputConverter<>(new ParameterizedTypeReference<List<AiComparisonResultDTO>>() {});
 
         // 3. 编写 Prompt
         String promptText = """
@@ -185,13 +182,13 @@ public class DocCompareBusinessTest {
         ));
 
         // 5. 调用并解析
-        List<AiComparisonResult> results = converter.convert(
+        List<AiComparisonResultDTO> results = converter.convert(
                 chatClientBuilder.build().prompt(prompt).call().content()
         );
 
         // 6. 打印结果 (修正序号)
         if (results != null) {
-            for (AiComparisonResult res : results) {
+            for (AiComparisonResultDTO res : results) {
                 // 计算全局真实序号 (全局偏移量 + AI返回的批次内序号)
                 // AI 返回的 index 是 1-based (1,2,3,4,5)
                 // globalOffset 是 0, 5, 10...

@@ -9,7 +9,7 @@ import lombok.Data;
  */
 @Data
 @Builder
-public class ComparisonSummary {
+public class ComparisonSummaryVO {
     private double globalVectorSimilarity;
     private int totalSimilarSegments;
 }

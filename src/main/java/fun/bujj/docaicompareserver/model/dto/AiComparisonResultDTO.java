@@ -6,7 +6,7 @@ import lombok.NoArgsConstructor;
 
 @Data
 @NoArgsConstructor
-public class AiComparisonResult {
+public class AiComparisonResultDTO {
 
     @JsonProperty("index")
     private int index; // 对应第几组片段

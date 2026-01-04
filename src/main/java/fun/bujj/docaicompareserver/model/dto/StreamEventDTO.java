@@ -12,7 +12,7 @@ import lombok.NoArgsConstructor;
 @Builder
 @AllArgsConstructor
 @NoArgsConstructor
-public class StreamEvent {
+public class StreamEventDTO {
     /**
      * 事件类型：
      * "SUMMARY" -> 包含 globalVectorSimilarity 等统计信息
