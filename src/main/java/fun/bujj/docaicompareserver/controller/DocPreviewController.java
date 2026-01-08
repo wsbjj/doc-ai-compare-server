@@ -2,9 +2,9 @@ package fun.bujj.docaicompareserver.controller;
 
 import fun.bujj.docaicompareserver.model.vo.DocDiffVO;
 import fun.bujj.docaicompareserver.model.vo.DocPreviewVO;
-import fun.bujj.docaicompareserver.model.vo.Result;
-import fun.bujj.docaicompareserver.service.DocDiffService;
-import fun.bujj.docaicompareserver.service.DocPreviewService;
+import fun.bujj.docaicompareserver.common.Result;
+import fun.bujj.docaicompareserver.service.biz.DocDiffService;
+import fun.bujj.docaicompareserver.service.biz.DocPreviewService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -45,7 +45,7 @@ public class DocPreviewController {
      */
     @PostMapping("/compare")
     public Result<DocDiffVO> compareDocs(@RequestParam("fileA") MultipartFile fileA,
-                                         @RequestParam("fileB") MultipartFile fileB) {
+            @RequestParam("fileB") MultipartFile fileB) {
 
         if (fileA.isEmpty() || fileB.isEmpty()) {
             return Result.error("对比文件不能为空");
@@ -65,8 +65,7 @@ public class DocPreviewController {
             // 调用 Service 生成 Diff HTML
             String resultHtml = docDiffService.compareDocFiles(
                     fileA.getInputStream(),
-                    fileB.getInputStream()
-            );
+                    fileB.getInputStream());
 
             // 封装 VO
             DocDiffVO vo = DocDiffVO.builder()

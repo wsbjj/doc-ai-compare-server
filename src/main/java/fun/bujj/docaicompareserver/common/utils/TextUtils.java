@@ -1,4 +1,4 @@
-package fun.bujj.docaicompareserver.utils;
+package fun.bujj.docaicompareserver.common.utils;
 
 /**
  * 文本处理工具类

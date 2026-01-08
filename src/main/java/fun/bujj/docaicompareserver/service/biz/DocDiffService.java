@@ -1,4 +1,4 @@
-package fun.bujj.docaicompareserver.service;
+package fun.bujj.docaicompareserver.service.biz;
 
 import com.github.difflib.DiffUtils;
 import com.github.difflib.patch.AbstractDelta;

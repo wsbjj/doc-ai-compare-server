@@ -18,7 +18,7 @@ import java.time.LocalDateTime;
 @NoArgsConstructor
 @AllArgsConstructor
 @TableName("doc_file_record")
-public class DocFileRecordEntity {
+public class DocFileRecord {
 
     @TableId(type = IdType.ASSIGN_UUID) // 自动生成 UUID
     private String id;

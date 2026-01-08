@@ -1,4 +1,4 @@
-package fun.bujj.docaicompareserver.utils;
+package fun.bujj.docaicompareserver.common.utils;
 
 import org.springframework.ai.document.Document;
 import org.springframework.ai.reader.tika.TikaDocumentReader;

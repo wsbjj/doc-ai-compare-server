@@ -1,4 +1,4 @@
-package fun.bujj.docaicompareserver.utils;
+package fun.bujj.docaicompareserver.common.utils;
 
 import org.jsoup.nodes.Element;
 import org.jsoup.nodes.Node;

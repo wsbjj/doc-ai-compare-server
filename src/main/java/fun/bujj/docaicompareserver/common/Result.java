@@ -1,6 +1,5 @@
-package fun.bujj.docaicompareserver.model.vo;
+package fun.bujj.docaicompareserver.common;
 
-import lombok.AllArgsConstructor;
 import lombok.Data;
 
 /**

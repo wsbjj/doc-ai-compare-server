@@ -1,4 +1,4 @@
-package fun.bujj.docaicompareserver.service;
+package fun.bujj.docaicompareserver.service.ai.tool;
 
 import fun.bujj.docaicompareserver.model.dto.RerankRequestDTO; // 【修改】引入 DTO
 import fun.bujj.docaicompareserver.model.dto.RerankResponseDTO; // 【修改】引入 DTO
@@ -30,7 +30,8 @@ public class RerankService {
 
     /**
      * 对文档列表进行重排序
-     * @param query 用户查询词
+     * 
+     * @param query       用户查询词
      * @param initialDocs 向量检索回来的粗排文档
      * @return 重排序后的文档
      */

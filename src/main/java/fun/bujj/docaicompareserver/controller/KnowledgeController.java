@@ -1,7 +1,8 @@
 package fun.bujj.docaicompareserver.controller;
 
+import fun.bujj.docaicompareserver.common.Result;
 import fun.bujj.docaicompareserver.model.vo.*;
-import fun.bujj.docaicompareserver.service.KnowledgeBaseService;
+import fun.bujj.docaicompareserver.service.ai.rag.KnowledgeBaseService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.ai.document.Document;
 import org.springframework.web.bind.annotation.*;
@@ -23,8 +24,7 @@ public class KnowledgeController {
     @PostMapping("/upload")
     public Result<UploadResultVO> upload(
             @RequestParam("file") MultipartFile file,
-            @RequestParam(value = "fileType", required = false) String fileType
-    ) {
+            @RequestParam(value = "fileType", required = false) String fileType) {
         String docId = knowledgeBaseService.uploadDocument(file, fileType);
         return Result.success(UploadResultVO.builder().docId(docId).build());
     }
@@ -38,8 +38,7 @@ public class KnowledgeController {
             @RequestParam(value = "fileType", required = false) String fileType,
             @RequestParam(value = "docId", required = false) String docId,
             @RequestParam(value = "topK", defaultValue = "5") int topK,
-            @RequestParam(value = "threshold", defaultValue = "0.6") double threshold
-    ) {
+            @RequestParam(value = "threshold", defaultValue = "0.6") double threshold) {
         // 1. 获取 Service 结果
         List<Document> results = knowledgeBaseService.search(query, fileType, docId, topK, threshold);
 
@@ -63,8 +62,7 @@ public class KnowledgeController {
     @PostMapping("/compare-upload")
     public Result<List<FileSimilarityVO>> compareWithKnowledgeBase(
             @RequestParam("file") MultipartFile file,
-            @RequestParam(value = "topK", defaultValue = "5") int topK
-    ) {
+            @RequestParam(value = "topK", defaultValue = "5") int topK) {
         // 直接调用修改后的 Service
         List<FileSimilarityVO> results = knowledgeBaseService.compareUploadedFileWithKB(file, topK);
         return Result.success(results);

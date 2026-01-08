@@ -1,10 +1,11 @@
-package fun.bujj.docaicompareserver.service;
+package fun.bujj.docaicompareserver.service.ai.rag;
 
 import cn.hutool.core.io.FileUtil;
 import cn.hutool.crypto.SecureUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import fun.bujj.docaicompareserver.mapper.DocFileRecordMapper;
-import fun.bujj.docaicompareserver.model.entity.DocFileRecordEntity;
+import fun.bujj.docaicompareserver.model.entity.DocFileRecord;
+import fun.bujj.docaicompareserver.service.ai.tool.RerankService;
 import io.minio.*;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -63,9 +64,8 @@ public class KnowledgeBaseService {
             String fileHash = SecureUtil.md5(file.getInputStream());
 
             // 2. 查重：数据库里有了吗？
-            DocFileRecordEntity existRecord = docFileRecordMapper.selectOne(
-                    new LambdaQueryWrapper<DocFileRecordEntity>().eq(DocFileRecordEntity::getFileHash, fileHash)
-            );
+            DocFileRecord existRecord = docFileRecordMapper.selectOne(
+                    new LambdaQueryWrapper<DocFileRecord>().eq(DocFileRecord::getFileHash, fileHash));
             if (existRecord != null) {
                 log.info("文件秒传成功 (已存在): {}", file.getOriginalFilename());
                 return existRecord.getId();
@@ -101,7 +101,7 @@ public class KnowledgeBaseService {
             vectorStore.add(chunks); // 存入 pgvector
 
             // 7. 保存记录到 MySQL/PG 主表
-            DocFileRecordEntity newRecord = DocFileRecordEntity.builder()
+            DocFileRecord newRecord = DocFileRecord.builder()
                     .id(docId)
                     .fileName(originalFilename)
                     .fileType(fileType)
@@ -137,7 +137,8 @@ public class KnowledgeBaseService {
         // 2. 构造存储路径：按日期归档，避免单文件夹文件过多
         // 格式：yyyy/MM/dd/docId.后缀
         String suffix = FileUtil.getSuffix(fileName); // 使用 Hutool 获取后缀
-        if (suffix == null) suffix = "bin";
+        if (suffix == null)
+            suffix = "bin";
 
         String datePath = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy/MM/dd"));
         String objectName = String.format("%s/%s.%s", datePath, docId, suffix);
@@ -151,8 +152,7 @@ public class KnowledgeBaseService {
                             .object(objectName)
                             .stream(inputStream, bytes.length, -1)
                             .contentType(contentType) // 设置 Content-Type 方便浏览器预览
-                            .build()
-            );
+                            .build());
         }
 
         log.info("MinIO 上传成功，路径: {}", objectName);
@@ -221,7 +221,7 @@ public class KnowledgeBaseService {
      * @return 带签名的临时 URL
      */
     public String getFilePreviewUrl(String docId) {
-        DocFileRecordEntity record = docFileRecordMapper.selectById(docId);
+        DocFileRecord record = docFileRecordMapper.selectById(docId);
         if (record == null) {
             throw new RuntimeException("文档不存在");
         }
@@ -233,8 +233,7 @@ public class KnowledgeBaseService {
                             .object(record.getStoragePath())
                             .method(Method.GET) // 【关键】需要 import io.minio.http.Method;
                             .expiry(1, TimeUnit.HOURS)
-                            .build()
-            );
+                            .build());
         } catch (Exception e) {
             log.error("生成预览链接失败", e);
             throw new RuntimeException("无法获取文件链接");
@@ -254,7 +253,8 @@ public class KnowledgeBaseService {
             ByteArrayResource resource = new ByteArrayResource(file.getBytes());
             TikaDocumentReader reader = new TikaDocumentReader(resource);
             List<Document> rawDocs = reader.get();
-            if (rawDocs.isEmpty()) return Collections.emptyList();
+            if (rawDocs.isEmpty())
+                return Collections.emptyList();
 
             TokenTextSplitter splitter = new TokenTextSplitter(800, 350, 5, 10000, true);
             List<Document> uploadChunks = splitter.apply(rawDocs);
@@ -285,10 +285,10 @@ public class KnowledgeBaseService {
                                 .query(Objects.requireNonNull(chunk.getText()))
                                 .topK(10) // 搜索前10个
                                 .similarityThreshold(0.5)
-                                .build()
-                );
+                                .build());
 
-                if (searchResults == null || searchResults.isEmpty()) continue;
+                if (searchResults == null || searchResults.isEmpty())
+                    continue;
 
                 // ================================================================
                 // 【核心修改】: 在当前这一轮搜索中，找出每个 doc_id 的最高分
@@ -298,14 +298,15 @@ public class KnowledgeBaseService {
 
                 for (Document res : searchResults) {
                     String dbDocId = (String) res.getMetadata().get("doc_id");
-                    if (dbDocId == null) continue;
+                    if (dbDocId == null)
+                        continue;
 
                     // 计算当前分
                     Object distObj = res.getMetadata().get("distance");
                     double distance = (distObj instanceof Number) ? ((Number) distObj).doubleValue() : 0.0;
                     double score = 1.0 - distance;
 
-                    // 只有当这个分数比该文档在“本轮”已记录的分数更高时，才更新
+                    // 只有当这个分数比该文档在"本轮"已记录的分数更高时，才更新
                     // 这样保证了对于 切片A，我们只取 doc_id 中最像 切片A 的那一段的分数
                     if (score > currentRoundMaxScore.getOrDefault(dbDocId, 0.0)) {
                         currentRoundMaxScore.put(dbDocId, score);
@@ -313,7 +314,7 @@ public class KnowledgeBaseService {
                     }
                 }
 
-                // 将本轮的“最高分”记录到全局统计中
+                // 将本轮的"最高分"记录到全局统计中
                 for (Map.Entry<String, Double> entry : currentRoundMaxScore.entrySet()) {
                     String docId = entry.getKey();
                     Double maxScore = entry.getValue();
@@ -338,7 +339,7 @@ public class KnowledgeBaseService {
                 double avgScore = totalScore / scores.size();
 
                 // 查文件名
-                DocFileRecordEntity record = docFileRecordMapper.selectById(docId);
+                DocFileRecord record = docFileRecordMapper.selectById(docId);
                 String fileName = (record != null) ? record.getFileName() : "未知文件";
 
                 // 拼接片段

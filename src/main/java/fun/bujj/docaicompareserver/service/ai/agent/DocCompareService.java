@@ -1,4 +1,4 @@
-package fun.bujj.docaicompareserver.service;
+package fun.bujj.docaicompareserver.service.ai.agent;
 
 import com.fasterxml.jackson.core.json.JsonReadFeature;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -6,12 +6,14 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import fun.bujj.docaicompareserver.model.dto.AiComparisonResultDTO;
+import fun.bujj.docaicompareserver.model.dto.DocCompareSaveDTO;
 import fun.bujj.docaicompareserver.model.dto.StreamEventDTO;
 import fun.bujj.docaicompareserver.model.vo.ComparisonSummaryVO;
 import fun.bujj.docaicompareserver.model.vo.DocCompareResponseVO;
-import fun.bujj.docaicompareserver.utils.DocumentLoaderUtils;
-import fun.bujj.docaicompareserver.utils.TextUtils;
-import fun.bujj.docaicompareserver.utils.VectorMathUtils;
+import fun.bujj.docaicompareserver.common.utils.DocumentLoaderUtils;
+import fun.bujj.docaicompareserver.common.utils.TextUtils;
+import fun.bujj.docaicompareserver.common.utils.VectorMathUtils;
+import fun.bujj.docaicompareserver.service.biz.DocCompareLogService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
@@ -23,10 +25,17 @@ import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
+import org.springframework.util.DigestUtils;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.FluxSink;
 
+import java.io.IOException;
+import java.net.SocketException;
+import java.math.BigDecimal;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Service
@@ -36,6 +45,8 @@ public class DocCompareService {
     private final EmbeddingModel embeddingModel;
     private final ChatClient.Builder chatClientBuilder;
 
+    private final DocCompareLogService docCompareLogService;
+
     // 相似度阈值 (低于此值的片段不进行 AI 对比)
     private static final double SIMILARITY_THRESHOLD = 0.78;
     // AI 分析每批次处理的片段数量
@@ -44,7 +55,8 @@ public class DocCompareService {
     private static final int EMBED_BATCH_SIZE = 5;
 
     // 内部记录类：存储片段对和初步的向量相似度分数
-    private record SegmentPair(String textA, String textB, double vectorScore) {}
+    private record SegmentPair(String textA, String textB, double vectorScore) {
+    }
 
     /**
      * 【普通同步接口】核心入口：对比两个资源文件
@@ -83,31 +95,25 @@ public class DocCompareService {
     }
 
     /**
-     * 【流式处理接口】核心入口
-     * 立即返回 Flux，后台异步线程处理业务逻辑，实现真正的流式响应
+     * 【流式处理接口-带ID】核心入口
+     * 使用已识别/匹配的文档ID进行比对与落库
      */
-    public Flux<StreamEventDTO> compareStream(Resource resourceA, Resource resourceB) {
-        // 使用 Flux.create 创建手动推送的流
+    public Flux<StreamEventDTO> compareStream(String idA, Resource resourceA, String idB, Resource resourceB) {
         return Flux.<StreamEventDTO>create(sink -> {
-
-            // 【非常重要】启动异步线程处理，避免阻塞 Controller 的主线程
             CompletableFuture.runAsync(() -> {
+                long startTime = System.currentTimeMillis();
                 try {
-                    // 1. 发送初始状态事件
                     sink.next(new StreamEventDTO("INFO", "正在解析文档内容..."));
-                    log.info("异步线程开始处理流式对比...");
 
-                    // 2. 读取与分片 (耗时操作)
                     List<Document> chunksA = DocumentLoaderUtils.loadAndSplit(resourceA);
                     List<Document> chunksB = DocumentLoaderUtils.loadAndSplit(resourceB);
-                    sink.next(new StreamEventDTO("INFO", String.format("文档解析完成，共切分为 A:%d / B:%d 个片段", chunksA.size(), chunksB.size())));
+                    sink.next(new StreamEventDTO("INFO",
+                            String.format("文档解析完成，共切分为 A:%d / B:%d 个片段", chunksA.size(), chunksB.size())));
 
-                    // 3. 向量化 (耗时操作)
                     sink.next(new StreamEventDTO("INFO", "正在进行向量化计算..."));
                     List<float[]> vectorsA = embedDocuments(chunksA);
                     List<float[]> vectorsB = embedDocuments(chunksB);
 
-                    // 4. 计算宏观相似度 & 匹配片段
                     float[] meanA = VectorMathUtils.calculateMeanVector(vectorsA);
                     float[] meanB = VectorMathUtils.calculateMeanVector(vectorsB);
                     double globalScore = VectorMathUtils.cosineSimilarity(meanA, meanB);
@@ -115,32 +121,35 @@ public class DocCompareService {
                     List<SegmentPair> allPairs = findSimilarSegments(chunksA, vectorsA, chunksB, vectorsB);
                     allPairs.sort(Comparator.comparingDouble(SegmentPair::vectorScore).reversed());
 
-                    // --- 【推送第一条数据事件】：统计概览 (SUMMARY) ---
                     ComparisonSummaryVO summary = ComparisonSummaryVO.builder()
                             .globalVectorSimilarity(globalScore * 100)
                             .totalSimilarSegments(allPairs.size())
                             .build();
                     sink.next(new StreamEventDTO("SUMMARY", summary));
-                    sink.next(new StreamEventDTO("INFO", String.format("发现 %d 组相似片段，开始 AI 深度分析...", allPairs.size())));
+                    sink.next(new StreamEventDTO("INFO",
+                            String.format("发现 %d 组相似片段，开始 AI 深度分析...", allPairs.size())));
 
-                    // 5. 分批 AI 分析并【逐批推送】 (最耗时步骤)
+                    List<AiComparisonResultDTO> resultCollector = new ArrayList<>();
                     if (!allPairs.isEmpty()) {
-                        streamBatchAnalyze(allPairs, sink);
+                        streamBatchAnalyze(allPairs, sink, resultCollector);
                     } else {
                         sink.next(new StreamEventDTO("INFO", "未发现足够相似的片段，无需 AI 介入。"));
                     }
 
-                    // 6. 结束流
+                    // 计算总字数并落库（使用真实ID）
+                    int totalWords = chunksA.stream().mapToInt(d -> Objects.requireNonNull(d.getText()).length()).sum()
+                            + chunksB.stream().mapToInt(d -> Objects.requireNonNull(d.getText()).length()).sum();
+                    saveToDatabase(idA, idB, startTime, totalWords, globalScore, resultCollector);
+                    sink.next(new StreamEventDTO("INFO", "✓ 对比结果已保存到数据库"));
+
                     sink.next(new StreamEventDTO("DONE", "对比流程结束"));
-                    sink.complete(); // 关闭流
+                    sink.complete();
 
                 } catch (Exception e) {
                     log.error("流式处理发生异常", e);
-                    // 向前端推送错误信息，而不是直接断开连接
                     sink.error(e);
                 }
             });
-
         });
     }
 
@@ -150,7 +159,7 @@ public class DocCompareService {
      * 向量检索寻找相似片段
      */
     private List<SegmentPair> findSimilarSegments(List<Document> chunksA, List<float[]> vectorsA,
-                                                  List<Document> chunksB, List<float[]> vectorsB) {
+            List<Document> chunksB, List<float[]> vectorsB) {
         List<SegmentPair> pairs = new ArrayList<>();
         for (int i = 0; i < chunksA.size(); i++) {
             float[] vA = vectorsA.get(i);
@@ -169,61 +178,115 @@ public class DocCompareService {
                 pairs.add(new SegmentPair(
                         chunksA.get(i).getText(),
                         chunksB.get(bestMatchIndex).getText(),
-                        maxScore
-                ));
+                        maxScore));
             }
         }
         return pairs;
     }
 
     /**
-     * 【流式专用】分批调用 AI，每处理完一批，就向 sink 推送一次数据
+     * [新增] 组装数据并调用 LogService 落库
      */
-    private void streamBatchAnalyze(List<SegmentPair> allPairs, reactor.core.publisher.FluxSink<StreamEventDTO> sink) {
+    private void saveToDatabase(String idA, String idB, long startTime, int totalWords, double vectorScore,
+            List<AiComparisonResultDTO> aiResults) {
+        DocCompareSaveDTO saveDTO = new DocCompareSaveDTO();
+        saveDTO.setBaseDocId(idA);
+        saveDTO.setCompareDocId(idB);
+        saveDTO.setProcessTimeMs((int) (System.currentTimeMillis() - startTime));
+        saveDTO.setTotalWords(totalWords);
+
+        // 估算 Token (粗略算法：1汉字 ≈ 1.5 token)
+        saveDTO.setTokenUsage((int) (totalWords * 1.5));
+
+        // 计算最终相似度：结合向量分数(40%) + AI分数(60%)
+        // 如果 AI 没结果，就只用向量分数
+        double finalScore = vectorScore;
+        String riskLevel = "LOW";
+        String summary = "向量检测相似度较高，无明显 AI 风险点。";
+
+        if (!aiResults.isEmpty()) {
+            // 计算 AI 平均分
+            double avgAiScore = aiResults.stream()
+                    .mapToInt(AiComparisonResultDTO::getSimilarityScore)
+                    .average().orElse(0);
+
+            // 综合评分公式
+            finalScore = (vectorScore * 0.4) + ((avgAiScore / 100.0) * 0.6);
+
+            // 判断风险 (如果有任何一个片段低于 60 分，视为 HIGH)
+            boolean hasHighRisk = aiResults.stream().anyMatch(r -> r.getSimilarityScore() < 60);
+            riskLevel = hasHighRisk ? "HIGH" : (finalScore < 0.8 ? "MEDIUM" : "LOW");
+
+            // 生成摘要：提取前 3 个主要差异点
+            summary = aiResults.stream()
+                    .filter(r -> r.getSimilarityScore() < 80)
+                    .limit(3)
+                    .map(AiComparisonResultDTO::getConclusion)
+                    .collect(Collectors.joining("; "));
+
+            if (summary.isEmpty()) {
+                summary = "文档内容高度一致，未发现显著差异。";
+            }
+        }
+
+        saveDTO.setSimilarity(BigDecimal.valueOf(finalScore));
+        saveDTO.setRiskLevel(riskLevel);
+        saveDTO.setResultSummary(TextUtils.limitText(summary, 500)); // 防止字段溢出
+
+        // 调用之前写好的 Service (它会自动计算工时)
+        docCompareLogService.saveCompareResult(saveDTO);
+        log.info("对比结果已自动落库: idA={}, idB={}, risk={}", idA, idB, riskLevel);
+    }
+
+    /**
+     * [修改] streamBatchAnalyze 方法签名，增加了 resultCollector 用于收集数据
+     */
+    private void streamBatchAnalyze(List<SegmentPair> allPairs,
+            FluxSink<StreamEventDTO> sink,
+            List<AiComparisonResultDTO> resultCollector) {
         int totalSize = allPairs.size();
-        int totalBatches = (int) Math.ceil((double) totalSize / BATCH_SIZE);
 
         for (int i = 0; i < totalSize; i += BATCH_SIZE) {
+            // ... (保持原有的分批逻辑不变) ...
             int currentBatch = (i / BATCH_SIZE) + 1;
-            // 通知前端进度
-            sink.next(new StreamEventDTO("INFO", String.format("正在进行 AI 分析: 第 %d/%d 批...", currentBatch, totalBatches)));
-
             int end = Math.min(i + BATCH_SIZE, totalSize);
             List<SegmentPair> batchPairs = allPairs.subList(i, end);
 
             try {
-                // 调用 AI (这是最耗时的一步)
-                List<AiComparisonResultDTO> batchAiResults = callAiForBatch(batchPairs);
+                // 通知前端
+                sink.next(new StreamEventDTO("INFO",
+                        String.format("正在 AI 分析 %d/%d...", currentBatch, (totalSize + BATCH_SIZE - 1) / BATCH_SIZE)));
 
-                if (batchAiResults != null) {
-                    for (AiComparisonResultDTO aiRes : batchAiResults) {
+                List<AiComparisonResultDTO> batchResults = callAiForBatch(batchPairs);
+
+                if (batchResults != null) {
+                    // [新增] 收集结果用于落库
+                    resultCollector.addAll(batchResults);
+
+                    // 推送给前端展示
+                    for (AiComparisonResultDTO aiRes : batchResults) {
                         int localIndex = aiRes.getIndex() - 1;
-                        // 校验索引防止 AI 幻觉越界
                         if (localIndex >= 0 && localIndex < batchPairs.size()) {
                             SegmentPair pair = batchPairs.get(localIndex);
-
-                            // 构建 VO 对象
-                            DocCompareResponseVO.SegmentAnalysis analysisVO = DocCompareResponseVO.SegmentAnalysis.builder()
-                                    .id(i + localIndex + 1) // 全局 ID
+                            DocCompareResponseVO.SegmentAnalysis analysisVO = DocCompareResponseVO.SegmentAnalysis
+                                    .builder()
+                                    .id(i + localIndex + 1)
                                     .vectorScore(pair.vectorScore() * 100)
                                     .aiScore(aiRes.getSimilarityScore())
-                                    .textA(TextUtils.limitText(pair.textA(), 200)) // 限制返回文本长度
+                                    .textA(TextUtils.limitText(pair.textA(), 200))
                                     .textB(TextUtils.limitText(pair.textB(), 200))
                                     .analysis(aiRes.getAnalysis())
                                     .conclusion(aiRes.getConclusion())
                                     .riskLevel(aiRes.getSimilarityScore() < 60 ? "HIGH_RISK" : "NORMAL")
                                     .build();
 
-                            // --- 【推送数据事件】：单条详情 (DETAIL) ---
-                            // 只要 AI 处理完，前端立刻就能收到这一条
                             sink.next(new StreamEventDTO("DETAIL", analysisVO));
                         }
                     }
                 }
             } catch (Exception e) {
-                log.error("第 {} 批次流式分析失败", currentBatch, e);
-                sink.next(new StreamEventDTO("INFO", String.format("⚠️ 第 %d 批次 AI 分析失败，跳过...", currentBatch)));
-                // 不抛出异常，继续处理下一批
+                log.error("批次分析异常", e);
+                // 不抛出，继续跑下一批
             }
         }
     }
@@ -234,7 +297,8 @@ public class DocCompareService {
     private List<DocCompareResponseVO.SegmentAnalysis> batchAnalyzeWithAi(List<SegmentPair> allPairs) {
         List<DocCompareResponseVO.SegmentAnalysis> finalResults = new ArrayList<>();
         int totalSize = allPairs.size();
-        if (totalSize == 0) return finalResults;
+        if (totalSize == 0)
+            return finalResults;
 
         log.info("开始 AI 分析，共 {} 条数据", totalSize);
 
@@ -275,42 +339,42 @@ public class DocCompareService {
         StringBuilder context = new StringBuilder();
         for (int k = 0; k < batchPairs.size(); k++) {
             context.append(String.format("""
-            --- 第 %d 组 ---
-            [A]: %s
-            [B]: %s
-            """, k + 1,
+                    --- 第 %d 组 ---
+                    [A]: %s
+                    [B]: %s
+                    """, k + 1,
                     TextUtils.limitText(batchPairs.get(k).textA(), 300),
                     TextUtils.limitText(batchPairs.get(k).textB(), 300)));
         }
 
-        BeanOutputConverter<List<AiComparisonResultDTO>> converter =
-                new BeanOutputConverter<>(new ParameterizedTypeReference<>() {});
+        BeanOutputConverter<List<AiComparisonResultDTO>> converter = new BeanOutputConverter<>(
+                new ParameterizedTypeReference<>() {
+                });
 
         String promptText = """
-        对比以下文本片段，并返回 JSON 数组。
-        
-        【评分标准】(similarity_score 0-100)：
-        - 0-59分：关键数值、逻辑突变 (高危)。
-        - 100分：完全一致。
-        
-        【待分析内容】：
-        {context}
-        
-        【输出要求】：
-        1. 只输出 JSON 数组，不要包含 Markdown 标记。
-        2. 确保所有字段名都有双引号。
-        
-        {format}
-        """;
+                对比以下文本片段，并返回 JSON 数组。
+
+                【评分标准】(similarity_score 0-100)：
+                - 0-59分：关键数值、逻辑突变 (高危)。
+                - 100分：完全一致。
+
+                【待分析内容】：
+                {context}
+
+                【输出要求】：
+                1. 只输出 JSON 数组，不要包含 Markdown 标记。
+                2. 确保所有字段名都有双引号。
+
+                {format}
+                """;
 
         PromptTemplate template = new PromptTemplate(promptText);
         Prompt prompt = template.create(Map.of(
                 "context", context.toString(),
-                "format", converter.getFormat()
-        ));
+                "format", converter.getFormat()));
 
-        // 1. 获取原始字符串
-        String rawContent = chatClientBuilder.build().prompt(prompt).call().content();
+        // 1. 获取原始字符串（带重试）
+        String rawContent = withRetry("chat_call", () -> chatClientBuilder.build().prompt(prompt).call().content());
 
         // 2. 强力清洗 & 宽容解析 (解决 AI 返回格式不标准问题)
         try {
@@ -325,7 +389,8 @@ public class DocCompareService {
      * 修改后的向量化方法：增加分批处理，防止请求包过大导致 Connection Reset
      */
     private List<float[]> embedDocuments(List<Document> docs) {
-        if (docs.isEmpty()) return new ArrayList<>();
+        if (docs.isEmpty())
+            return new ArrayList<>();
 
         List<float[]> allEmbeddings = new ArrayList<>();
         List<String> allTexts = docs.stream().map(Document::getText).toList();
@@ -336,8 +401,8 @@ public class DocCompareService {
             List<String> batchTexts = allTexts.subList(i, end);
 
             try {
-                // 发送小批次请求
-                List<float[]> batchEmbeddings = embeddingModel.embed(batchTexts);
+                // 发送小批次请求（带重试）
+                List<float[]> batchEmbeddings = withRetry("embedding_batch", () -> embeddingModel.embed(batchTexts));
                 allEmbeddings.addAll(batchEmbeddings);
             } catch (Exception e) {
                 log.error("向量化批次 [{} - {}] 失败: {}", i, end, e.getMessage());
@@ -348,30 +413,95 @@ public class DocCompareService {
     }
 
     /**
-     * 【容错】配置一个“宽容”的 ObjectMapper 来解析不规范的 JSON
+     * 【容错】配置一个"宽容"的 ObjectMapper 来解析不规范的 JSON
      */
     private List<AiComparisonResultDTO> parseJsonLeniently(String raw) throws Exception {
         String jsonString = extractJsonArray(raw);
         ObjectMapper lenientMapper = JsonMapper.builder()
                 .enable(JsonReadFeature.ALLOW_UNQUOTED_FIELD_NAMES) // 允许无引号字段
-                .enable(JsonReadFeature.ALLOW_SINGLE_QUOTES)        // 允许单引号
-                .enable(JsonReadFeature.ALLOW_JAVA_COMMENTS)        // 允许注释
+                .enable(JsonReadFeature.ALLOW_SINGLE_QUOTES) // 允许单引号
+                .enable(JsonReadFeature.ALLOW_JAVA_COMMENTS) // 允许注释
                 .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
                 .build();
 
-        return lenientMapper.readValue(jsonString, new TypeReference<List<AiComparisonResultDTO>>() {});
+        return lenientMapper.readValue(jsonString, new TypeReference<List<AiComparisonResultDTO>>() {
+        });
     }
 
     /**
      * 提取字符串中第一个 [ 和最后一个 ] 之间的内容
      */
     private String extractJsonArray(String raw) {
-        if (raw == null) return "[]";
+        if (raw == null)
+            return "[]";
         int start = raw.indexOf("[");
         int end = raw.lastIndexOf("]");
         if (start == -1 || end == -1 || start > end) {
             return raw.replace("```json", "").replace("```", "").trim();
         }
         return raw.substring(start, end + 1);
+    }
+
+    /**
+     * 通用重试工具：针对网络抖动（Socket/IO）做有限重试 + 指数退避
+     */
+    private <T> T withRetry(String name, Supplier<T> action) {
+        int attempts = 0;
+        long backoffMs = 500;
+        while (true) {
+            try {
+                return action.get();
+            } catch (Exception ex) {
+                attempts++;
+                if (!isRetryable(ex) || attempts >= 3) {
+                    throw ex;
+                }
+                log.warn("{} 调用失败，第{}次重试，原因: {}", name, attempts, ex.getMessage());
+                try {
+                    Thread.sleep(backoffMs);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("重试被中断", ie);
+                }
+                backoffMs = Math.min(backoffMs * 2, 4000);
+            }
+        }
+    }
+
+    /**
+     * 判断异常是否可重试（网络重置/IO）
+     */
+    private boolean isRetryable(Throwable ex) {
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof SocketException || cur instanceof IOException) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * 【业务逻辑】计算文件 Hash 并匹配数据库或生成临时 ID
+     * 
+     * @param file 上传的文件
+     * @return 匹配到的真实 ID 或者生成的临时 ID
+     */
+    public String matchIdOrGenTemp(org.springframework.web.multipart.MultipartFile file) throws IOException {
+        // 计算 MD5
+        String fileHash = DigestUtils.md5DigestAsHex(file.getInputStream());
+
+        // 调用 docCompareLogService 查重
+        String realId = docCompareLogService.findExistingFileId(fileHash);
+
+        if (realId != null) {
+            log.info("文件命中数据库: hash={}, id={}", fileHash, realId);
+            return realId; // 命中数据库
+        } else {
+            String tempId = "TEMP_" + UUID.randomUUID().toString().substring(0, 8);
+            log.info("生成临时 ID: hash={}, tempId={}", fileHash, tempId);
+            return tempId; // 没命中，生成临时ID
+        }
     }
 }
