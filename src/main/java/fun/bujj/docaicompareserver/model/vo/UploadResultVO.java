@@ -11,6 +11,9 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class UploadResultVO {
     private String docId;
-    // success 和 message 字段已经在 Result 包装类里了，这里只放核心数据
-    // 如果前端非要保留原来的 success 字段，也可以加在这里
+    /**
+     * 处理状态：PROCESSING / READY / FAILED
+     * (同步接口可能不返回此字段或为 null)
+     */
+    private String status;
 }

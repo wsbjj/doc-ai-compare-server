@@ -19,7 +19,7 @@ public class KnowledgeController {
     private final KnowledgeBaseService knowledgeBaseService;
 
     /**
-     * 上传文档到知识库
+     * 上传文档到知识库（同步，适合小文件）
      */
     @PostMapping("/upload")
     public Result<UploadResultVO> upload(
@@ -27,6 +27,30 @@ public class KnowledgeController {
             @RequestParam(value = "fileType", required = false) String fileType) {
         String docId = knowledgeBaseService.uploadDocument(file, fileType);
         return Result.success(UploadResultVO.builder().docId(docId).build());
+    }
+
+    /**
+     * 异步上传文档到知识库（推荐用于大文件 / 含图片的 PDF）
+     *
+     * <p>
+     * 立即返回 docId，后台执行 OCR + 向量化。
+     * 可通过 {@code GET /status/{docId}} 轮询处理进度。
+     */
+    @PostMapping("/upload-async")
+    public Result<UploadResultVO> uploadAsync(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "fileType", required = false) String fileType) {
+        String docId = knowledgeBaseService.uploadDocumentAsync(file, fileType);
+        return Result.success(UploadResultVO.builder().docId(docId).status("PROCESSING").build());
+    }
+
+    /**
+     * 查询文档处理状态（配合异步上传使用）
+     */
+    @GetMapping("/status/{docId}")
+    public Result<UploadResultVO> getStatus(@PathVariable String docId) {
+        String status = knowledgeBaseService.getDocumentStatus(docId);
+        return Result.success(UploadResultVO.builder().docId(docId).status(status).build());
     }
 
     /**

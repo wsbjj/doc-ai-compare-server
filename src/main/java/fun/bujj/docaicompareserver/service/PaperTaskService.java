@@ -1,0 +1,178 @@
+package fun.bujj.docaicompareserver.service;
+
+import com.fasterxml.jackson.core.json.JsonReadFeature;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import fun.bujj.docaicompareserver.mapper.PaperTaskMapper;
+import fun.bujj.docaicompareserver.model.dto.PaperAgentOutputsDTO;
+import fun.bujj.docaicompareserver.model.dto.PaperQualityReport;
+import fun.bujj.docaicompareserver.model.entity.PaperTask;
+import fun.bujj.docaicompareserver.model.entity.PaperTaskStatus;
+import fun.bujj.docaicompareserver.service.ai.agent.CheckAgentService;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.scheduling.annotation.Async;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.multipart.MultipartFile;
+
+import java.time.LocalDateTime;
+import java.util.UUID;
+import java.util.HashMap;
+import java.util.Map;
+
+/**
+ * 论文质检任务服务：创建任务、执行多 Agent 质检、主控汇总、持久化 result_json 与状态。
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class PaperTaskService {
+
+    private final PaperTaskMapper paperTaskMapper;
+    private final MinioService minioService;
+    private final CheckAgentService checkAgentService;
+    private final ChatClient.Builder chatClientBuilder;
+
+    private static final ObjectMapper JSON_MAPPER = JsonMapper.builder()
+            .enable(JsonReadFeature.ALLOW_UNQUOTED_FIELD_NAMES)
+            .enable(JsonReadFeature.ALLOW_SINGLE_QUOTES)
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+            .build();
+
+    private static final String MASTER_SYSTEM = "你是论文质检汇总专家。根据「查重」「逻辑」「规范」三个子 Agent 的原始输出，"
+            + "汇总为一份统一报告。要求：1) 去除重复或矛盾的建议；2) 按严重程度（HIGH、MEDIUM、LOW）排序改进建议；"
+            + "3) 优先告诉用户“哪里有问题、如何修改”，而不是只给一个分数；"
+            + "4) 输出标准 JSON，且仅输出 JSON，不要 Markdown 代码块或其它说明。"
+            + "JSON 结构必须至少包含："
+            + "plagiarismLevel(字符串), plagiarismScore(数字), logicScore(数字), complianceScore(数字), overallScore(数字), "
+            + "suggestions(数组，每项含 severity=\"HIGH\"|\"MEDIUM\"|\"LOW\", dimension=\"PLAGIARISM\"|\"LOGIC\"|\"COMPLIANCE\", description=字符串)。"
+            + "如果可能，请额外输出 sectionIssues(数组)，用于标记具体章节/段落的问题，每项含："
+            + "section(字符串，可选), paragraphIndex(数字，可选), dimension(字符串), severity(字符串), problem(字符串), suggestion(字符串)。";
+
+    /**
+     * 创建任务：上传到 MinIO，落库 PENDING，返回任务 ID
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public PaperTask createTask(MultipartFile file) throws Exception {
+        String minioUrl = minioService.uploadPaperFile(file);
+        String fileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "paper";
+        // 初始各 Agent 状态：均为 PENDING
+        String initialAgentStatusJson = buildAgentStatusJson("PENDING", "PENDING", "PENDING", "PENDING");
+        PaperTask task = PaperTask.builder()
+                .id(UUID.randomUUID().toString())
+                .fileName(fileName)
+                .minioUrl(minioUrl)
+                .status(PaperTaskStatus.PENDING)
+                .stage("UPLOADED")
+                .progress(0)
+                .agentStatusJson(initialAgentStatusJson)
+                .createTime(LocalDateTime.now())
+                .build();
+        paperTaskMapper.insert(task);
+        return task;
+    }
+
+    /**
+     * 同步执行质检：PROCESSING → 三路 Agent → 主控汇总 → 写 result_json，状态 COMPLETED/FAILED
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void runCheckSync(String taskId) {
+        PaperTask task = paperTaskMapper.selectById(taskId);
+        if (task == null) {
+            throw new RuntimeException("任务不存在: " + taskId);
+        }
+        task.setStatus(PaperTaskStatus.PROCESSING);
+        task.setStage("PLAGIARISM");
+        task.setProgress(20);
+        task.setAgentStatusJson(buildAgentStatusJson("RUNNING", "PENDING", "PENDING", "PENDING"));
+        paperTaskMapper.updateById(task);
+
+        try {
+            PaperAgentOutputsDTO outputs = checkAgentService.runAll(task.getMinioUrl());
+            // 三个子 Agent 已执行完成
+            task.setStage("REVIEW");
+            task.setProgress(80);
+            task.setAgentStatusJson(buildAgentStatusJson("DONE", "DONE", "DONE", "RUNNING"));
+            paperTaskMapper.updateById(task);
+
+            String reportJson = aggregateAndParseToJson(outputs);
+            task.setResultJson(reportJson);
+            task.setStatus(PaperTaskStatus.COMPLETED);
+            task.setStage("COMPLETED");
+            task.setProgress(100);
+            task.setAgentStatusJson(buildAgentStatusJson("DONE", "DONE", "DONE", "DONE"));
+        } catch (Exception e) {
+            log.error("质检失败: taskId={}", taskId, e);
+            task.setStatus(PaperTaskStatus.FAILED);
+            task.setStage("FAILED");
+            task.setResultJson("{\"error\":\"" + escapeJson(e.getMessage()) + "\"}");
+        }
+        paperTaskMapper.updateById(task);
+    }
+
+    /**
+     * 异步执行质检（后台执行，不阻塞接口）
+     */
+    @Async
+    public void runCheckAsync(String taskId) {
+        runCheckSync(taskId);
+    }
+
+    /**
+     * 主控 Prompt：汇总三路输出，要求大模型输出标准 JSON
+     */
+    private String aggregateAndParseToJson(PaperAgentOutputsDTO outputs) throws Exception {
+        String user = String.format(
+                "【查重 Agent 输出】\n%s\n\n【逻辑 Agent 输出】\n%s\n\n【规范 Agent 输出】\n%s",
+                outputs.getPlagiarismResult(), outputs.getLogicResult(), outputs.getComplianceResult());
+
+        String raw = chatClientBuilder.defaultSystem(MASTER_SYSTEM)
+                .build()
+                .prompt()
+                .user(user)
+                .call()
+                .content();
+
+        String json = extractFirstJsonObject(raw);
+        // 校验可解析为 PaperQualityReport
+        JSON_MAPPER.readValue(json, PaperQualityReport.class);
+        return json;
+    }
+
+    private static String extractFirstJsonObject(String raw) {
+        if (raw == null) return "{}";
+        String cleaned = raw.replace("```json", "").replace("```", "").trim();
+        int start = cleaned.indexOf('{');
+        int end = cleaned.lastIndexOf('}');
+        if (start == -1 || end == -1 || start > end) return "{}";
+        return cleaned.substring(start, end + 1);
+    }
+
+    private static String escapeJson(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ");
+    }
+
+    /**
+     * 构造 agentStatus JSON 字符串，键固定为 plagiarism / logic / compliance / review。
+     */
+    private static String buildAgentStatusJson(String plagiarism, String logic, String compliance, String review) {
+        try {
+            Map<String, String> map = new HashMap<>();
+            map.put("plagiarism", plagiarism);
+            map.put("logic", logic);
+            map.put("compliance", compliance);
+            map.put("review", review);
+            return JSON_MAPPER.writeValueAsString(map);
+        } catch (Exception e) {
+            return "{\"plagiarism\":\"" + plagiarism + "\",\"logic\":\"" + logic + "\",\"compliance\":\"" + compliance + "\",\"review\":\"" + review + "\"}";
+        }
+    }
+
+    public PaperTask getTask(String taskId) {
+        return paperTaskMapper.selectById(taskId);
+    }
+}
