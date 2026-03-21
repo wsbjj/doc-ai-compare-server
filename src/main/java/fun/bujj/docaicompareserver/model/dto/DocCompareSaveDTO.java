@@ -38,4 +38,10 @@ public class DocCompareSaveDTO {
 
     @Schema(description = "两份文档总字数 (用于自动计算节省工时)")
     private Integer totalWords;
+
+    @Schema(description = "基准文档原始文件名（快照，用于仪表盘；TEMP_ 等未入库 ID 时必填）")
+    private String baseFileName;
+
+    @Schema(description = "对比文档原始文件名（快照）")
+    private String compareFileName;
 }

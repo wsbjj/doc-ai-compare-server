@@ -6,8 +6,13 @@ import com.github.difflib.patch.Chunk;
 import com.github.difflib.patch.DeltaType;
 import com.github.difflib.patch.Patch;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.text.PDFTextStripper;
 import org.apache.poi.hwpf.HWPFDocument;
 import org.apache.poi.hwpf.converter.WordToHtmlConverter;
+import org.apache.poi.xwpf.extractor.XWPFWordExtractor;
+import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.springframework.stereotype.Service;
 import org.w3c.dom.Document;
 
@@ -30,12 +35,12 @@ import java.util.regex.Pattern;
 public class DocDiffService {
 
     /**
-     * 对比两个 Doc 文件，返回保留格式的 HTML 差异报告
+     * 对比两个 Word 文件（.doc / .docx），返回 HTML 差异报告
      */
-    public String compareDocFiles(InputStream fileA, InputStream fileB) {
+    public String compareDocFiles(InputStream fileA, String fileAName, InputStream fileB, String fileBName) {
         // 1. 将两个文档都转为 HTML 字符串
-        String htmlA = convertDocToHtml(fileA);
-        String htmlB = convertDocToHtml(fileB);
+        String htmlA = convertWordToHtml(fileA, fileAName);
+        String htmlB = convertWordToHtml(fileB, fileBName);
 
         // 2. 将 HTML 拆解为 Token 列表 (标签 vs 文本)
         List<String> tokensA = tokenizeHtml(htmlA);
@@ -51,27 +56,99 @@ public class DocDiffService {
     /**
      * 辅助方法：POI Word 转 HTML
      */
-    private String convertDocToHtml(InputStream inputStream) {
+    private String convertWordToHtml(InputStream inputStream, String originalFilename) {
         try {
-            HWPFDocument wordDocument = new HWPFDocument(inputStream);
-            Document document = DocumentBuilderFactory.newInstance().newDocumentBuilder().newDocument();
-            WordToHtmlConverter wordToHtmlConverter = new WordToHtmlConverter(document);
+            if (originalFilename != null && originalFilename.toLowerCase().endsWith(".pdf")) {
+                return convertPdfToHtml(inputStream);
+            }
+            if (originalFilename != null && originalFilename.toLowerCase().endsWith(".docx")) {
+                return convertDocxToHtml(inputStream);
+            }
 
-            // 配置图片内嵌
-            wordToHtmlConverter.setPicturesManager((content, pictureType, suggestedName, widthInches, heightInches) -> {
-                return "data:image/" + pictureType.getExtension() + ";base64," +
-                        java.util.Base64.getEncoder().encodeToString(content);
-            });
-
-            wordToHtmlConverter.processDocument(wordDocument);
-            Document htmlDocument = wordToHtmlConverter.getDocument();
-
-            // 【优化点】调用抽取的通用转换方法
-            return transformDocumentToString(htmlDocument);
-
+            return convertDocToHtml(inputStream);
         } catch (Exception e) {
-            log.error("DOC转HTML失败", e);
+            log.error("Word 转 HTML 失败", e);
             throw new RuntimeException("文件解析失败: " + e.getMessage());
+        }
+    }
+
+    /**
+     * .doc Word 转 HTML
+     */
+    private String convertDocToHtml(InputStream inputStream) throws Exception {
+        HWPFDocument wordDocument = new HWPFDocument(inputStream);
+        Document document = DocumentBuilderFactory.newInstance().newDocumentBuilder().newDocument();
+        WordToHtmlConverter wordToHtmlConverter = new WordToHtmlConverter(document);
+
+        // 配置图片内嵌
+        wordToHtmlConverter.setPicturesManager((content, pictureType, suggestedName, widthInches, heightInches) -> {
+            return "data:image/" + pictureType.getExtension() + ";base64," +
+                    java.util.Base64.getEncoder().encodeToString(content);
+        });
+
+        wordToHtmlConverter.processDocument(wordDocument);
+        Document htmlDocument = wordToHtmlConverter.getDocument();
+
+        return transformDocumentToString(htmlDocument);
+    }
+
+    /**
+     * .docx 仅抽取文本生成基础 HTML（用于 diff token 化）
+     */
+    private String convertDocxToHtml(InputStream inputStream) throws Exception {
+        try (XWPFDocument xwpfDocument = new XWPFDocument(inputStream);
+                XWPFWordExtractor extractor = new XWPFWordExtractor(xwpfDocument)) {
+
+            String text = extractor.getText();
+            if (text == null || text.isBlank()) {
+                return "<div></div>";
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("<div>");
+            String[] lines = text.split("\\R");
+            for (String line : lines) {
+                if (line == null) {
+                    continue;
+                }
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                sb.append("<p>").append(escapeHtml(trimmed)).append("</p>");
+            }
+            sb.append("</div>");
+            return sb.toString();
+        }
+    }
+
+    /**
+     * .pdf 提取文本后生成“基础 HTML”，用于 diff token 化
+     */
+    private String convertPdfToHtml(InputStream inputStream) throws Exception {
+        byte[] bytes = inputStream.readAllBytes();
+        try (PDDocument pdf = Loader.loadPDF(bytes)) {
+            PDFTextStripper stripper = new PDFTextStripper();
+            String text = stripper.getText(pdf);
+            if (text == null || text.isBlank()) {
+                return "<div></div>";
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("<div>");
+            String[] lines = text.split("\\R");
+            for (String line : lines) {
+                if (line == null) {
+                    continue;
+                }
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                sb.append("<p>").append(escapeHtml(trimmed)).append("</p>");
+            }
+            sb.append("</div>");
+            return sb.toString();
         }
     }
 
@@ -186,5 +263,16 @@ public class DocDiffService {
 
     private boolean isTag(String token) {
         return token.startsWith("<") && token.endsWith(">");
+    }
+
+    private String escapeHtml(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;");
     }
 }

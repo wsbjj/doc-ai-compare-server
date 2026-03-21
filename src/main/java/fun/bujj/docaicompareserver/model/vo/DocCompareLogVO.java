@@ -7,12 +7,6 @@ import lombok.EqualsAndHashCode;
 
 @Data
 @EqualsAndHashCode(callSuper = true)
-@Schema(description = "文档对比记录展示对象")
+@Schema(description = "文档对比记录展示对象（文件名使用父类 DocCompareLog 字段，避免与 JOIN 映射重复定义）")
 public class DocCompareLogVO extends DocCompareLog {
-
-    @Schema(description = "基准文件名 (A文档)")
-    private String baseFileName;
-
-    @Schema(description = "对比文件名 (B文档)")
-    private String compareFileName;
 }

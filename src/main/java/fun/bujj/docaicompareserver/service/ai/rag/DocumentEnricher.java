@@ -13,6 +13,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import javax.imageio.ImageIO;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -43,12 +45,24 @@ public class DocumentEnricher {
 
     private final OcrService ocrService;
 
-    /** 每页文本长度阈值：超过此值认为 Tika 已提取足够文字，不做全页 OCR */
+    /** 每页文本长度阈值：超过此值认为 Tika 已提取足够文字，不做全页 OCR（纯图 PDF 一般远低于此值，会走整页视觉识别） */
     @Value("${ocr.text-threshold:500}")
     private int ocrTextThreshold;
 
-    /** PDF 全页截图的 DPI（扫描件 OCR 用） */
-    private static final float PAGE_RENDER_DPI = 150f;
+    /** PDF 整页渲染 DPI，扫描件/图片型 PDF 用；过高会增大请求体、触发网关限制 */
+    @Value("${ocr.page-render-dpi:144}")
+    private float pageRenderDpi;
+
+    /** 送 OCR 前将长边缩放到不超过该值（像素），减轻 Vision API 压力 */
+    @Value("${ocr.max-image-side-px:1536}")
+    private int maxImageSidePx;
+
+    /**
+     * 单份 PDF 最多做「整页视觉 OCR」的页数（图片型/扫描页），0 表示不限制。
+     * 仅限制整页截图 OCR；文字充足页的「嵌入插图 OCR」不受此项限制。
+     */
+    @Value("${ocr.max-pdf-pages-to-ocr:0}")
+    private int maxPdfPagesToOcr;
 
     /**
      * 富化 PDF 文档：合并文字层 + 图片 OCR
@@ -63,25 +77,35 @@ public class DocumentEnricher {
             StringBuilder enrichedText = new StringBuilder();
 
             int pageCount = document.getNumberOfPages();
-            log.info("开始富化 PDF，共 {} 页", pageCount);
+            int fullPageOcrRemaining = maxPdfPagesToOcr <= 0 ? Integer.MAX_VALUE : maxPdfPagesToOcr;
+            log.info("开始富化 PDF，共 {} 页（图片型页：PDFBox 渲染整页 + 视觉模型 OCR，无需本地 Tesseract；整页 OCR 页数上限={}）",
+                    pageCount, maxPdfPagesToOcr <= 0 ? "不限" : maxPdfPagesToOcr);
 
             for (int pageIndex = 0; pageIndex < pageCount; pageIndex++) {
                 // 1. 提取当前页的文字层
                 stripper.setStartPage(pageIndex + 1);
                 stripper.setEndPage(pageIndex + 1);
                 String pageText = stripper.getText(document).strip();
+                int textLen = pageText.length();
 
                 enrichedText.append(pageText);
 
-                // 2. 判断是否需要 OCR
-                if (pageText.length() < ocrTextThreshold) {
-                    // 文字极少 → 纯扫描件，对整页截图做 OCR
-                    log.debug("第 {} 页文字量不足（{}字），执行全页 OCR", pageIndex + 1, pageText.length());
-                    String fullPageOcr = ocrFullPage(renderer, pageIndex, pageIndex + 1);
-                    enrichedText.append(fullPageOcr);
+                // 2. 判断是否需要 OCR：文字层薄弱（含纯图片页、扫描件）→ 整页送视觉模型；否则只 OCR 嵌入位图
+                boolean lowText = textLen < ocrTextThreshold;
+
+                if (lowText) {
+                    if (fullPageOcrRemaining > 0) {
+                        log.debug("第 {} 页文字量不足（{}字），执行全页视觉 OCR（图片型/扫描 PDF）", pageIndex + 1, textLen);
+                        String fullPageOcr = ocrFullPage(renderer, pageIndex, pageIndex + 1);
+                        enrichedText.append(fullPageOcr);
+                        if (maxPdfPagesToOcr > 0) {
+                            fullPageOcrRemaining--;
+                        }
+                    } else {
+                        log.warn("第 {} 页需全页 OCR 但已达 ocr.max-pdf-pages-to-ocr 上限，跳过本页整页 OCR", pageIndex + 1);
+                    }
                 } else {
-                    // 文字充足 → 只对页内嵌入的插图做 OCR
-                    log.debug("第 {} 页文字充足（{}字），仅对嵌入插图做 OCR", pageIndex + 1, pageText.length());
+                    log.debug("第 {} 页文字充足（{}字），仅对嵌入插图做 OCR", pageIndex + 1, textLen);
                     List<String> embeddedImageOcrs = ocrEmbeddedImages(document, pageIndex, pageIndex + 1);
                     embeddedImageOcrs.forEach(enrichedText::append);
                 }
@@ -102,7 +126,8 @@ public class DocumentEnricher {
      */
     private String ocrFullPage(PDFRenderer renderer, int pageIndex, int pageNumber) {
         try {
-            BufferedImage pageImage = renderer.renderImageWithDPI(pageIndex, PAGE_RENDER_DPI, ImageType.RGB);
+            BufferedImage pageImage = renderer.renderImageWithDPI(pageIndex, pageRenderDpi, ImageType.RGB);
+            pageImage = limitImageSize(pageImage, maxImageSidePx);
             byte[] imageBytes = toBytes(pageImage, "png");
             String hint = "第" + pageNumber + "页扫描件";
             return ocrService.recognizeImage(imageBytes, "image/png", hint);
@@ -133,6 +158,7 @@ public class DocumentEnricher {
                         if (image.getWidth() < 50 || image.getHeight() < 50)
                             continue;
 
+                        image = limitImageSize(image, maxImageSidePx);
                         byte[] imageBytes = toBytes(image, "png");
                         imgIndex++;
                         String hint = "第" + pageNumber + "页插图" + imgIndex;
@@ -149,6 +175,33 @@ public class DocumentEnricher {
             log.warn("提取第 {} 页嵌入图片失败: {}", pageNumber, e.getMessage());
         }
         return results;
+    }
+
+    /**
+     * 缩小过长边，避免 Vision 请求体过大或超出模型边长限制
+     */
+    private static BufferedImage limitImageSize(BufferedImage src, int maxSide) {
+        if (src == null || maxSide <= 0) {
+            return src;
+        }
+        int w = src.getWidth();
+        int h = src.getHeight();
+        int longest = Math.max(w, h);
+        if (longest <= maxSide) {
+            return src;
+        }
+        double scale = (double) maxSide / longest;
+        int nw = Math.max(1, (int) Math.round(w * scale));
+        int nh = Math.max(1, (int) Math.round(h * scale));
+        BufferedImage out = new BufferedImage(nw, nh, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = out.createGraphics();
+        try {
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g.drawImage(src, 0, 0, nw, nh, null);
+        } finally {
+            g.dispose();
+        }
+        return out;
     }
 
     /**

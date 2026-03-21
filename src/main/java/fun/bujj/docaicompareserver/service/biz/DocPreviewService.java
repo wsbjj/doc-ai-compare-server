@@ -1,6 +1,11 @@
 package fun.bujj.docaicompareserver.service.biz;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.text.PDFTextStripper;
+import org.apache.poi.xwpf.usermodel.XWPFDocument;
+import org.apache.poi.xwpf.extractor.XWPFWordExtractor;
 import org.apache.poi.hwpf.HWPFDocument;
 import org.apache.poi.hwpf.converter.WordToHtmlConverter;
 import org.springframework.stereotype.Service;
@@ -19,31 +24,123 @@ import java.io.InputStream;
 public class DocPreviewService {
 
     /**
-     * 将 .doc 文件转换为纯净的 HTML 字符串
+     * 将 Word 文档（.doc / .docx）转换为纯净的 HTML 字符串
      */
-    public String convertDocToHtml(InputStream inputStream) {
+    public String convertWordToHtml(InputStream inputStream, String originalFilename) {
         try {
-            HWPFDocument wordDocument = new HWPFDocument(inputStream);
-            org.w3c.dom.Document document = DocumentBuilderFactory.newInstance().newDocumentBuilder().newDocument();
-            WordToHtmlConverter wordToHtmlConverter = new WordToHtmlConverter(document);
-            wordToHtmlConverter.processDocument(wordDocument);
-            org.w3c.dom.Document htmlDocument = wordToHtmlConverter.getDocument();
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-            // 使用标准接口 Source
-            javax.xml.transform.Source domSource = new DOMSource(htmlDocument);
-            StreamResult streamResult = new StreamResult(out);
-
-            TransformerFactory tf = TransformerFactory.newInstance();
-            Transformer serializer = tf.newTransformer();
-            serializer.setOutputProperty(OutputKeys.ENCODING, "UTF-8");
-            serializer.setOutputProperty(OutputKeys.INDENT, "yes");
-            serializer.setOutputProperty(OutputKeys.METHOD, "html");
-            serializer.transform(domSource, streamResult);
-
-            return out.toString();
+            if (originalFilename != null && originalFilename.toLowerCase().endsWith(".docx")) {
+                return convertDocxToHtml(inputStream);
+            }
+            return convertDocToHtml(inputStream);
         } catch (Exception e) {
-            log.error("DOC转HTML失败", e);
+            log.error("Word 转 HTML 失败", e);
+            throw new RuntimeException("文件解析失败: " + e.getMessage());
+        }
+    }
+
+    /**
+     * 将 .doc（Word 97-2003）转换为 HTML
+     */
+    public String convertDocToHtml(InputStream inputStream) throws Exception {
+        HWPFDocument wordDocument = new HWPFDocument(inputStream);
+        org.w3c.dom.Document document = DocumentBuilderFactory.newInstance().newDocumentBuilder().newDocument();
+        WordToHtmlConverter wordToHtmlConverter = new WordToHtmlConverter(document);
+        wordToHtmlConverter.processDocument(wordDocument);
+        org.w3c.dom.Document htmlDocument = wordToHtmlConverter.getDocument();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+        javax.xml.transform.Source domSource = new DOMSource(htmlDocument);
+        StreamResult streamResult = new StreamResult(out);
+
+        TransformerFactory tf = TransformerFactory.newInstance();
+        Transformer serializer = tf.newTransformer();
+        serializer.setOutputProperty(OutputKeys.ENCODING, "UTF-8");
+        serializer.setOutputProperty(OutputKeys.INDENT, "yes");
+        serializer.setOutputProperty(OutputKeys.METHOD, "html");
+        serializer.transform(domSource, streamResult);
+
+        return out.toString();
+    }
+
+    /**
+     * 将 .docx 转换为“基础 HTML”（用于预览/差异算法 Token 化）
+     *
+     * 说明：POI 可稳定抽取文本，但样式/图片完整保留需要额外库支持。
+     */
+    private String convertDocxToHtml(InputStream inputStream) throws Exception {
+        try (XWPFDocument xwpfDocument = new XWPFDocument(inputStream);
+                XWPFWordExtractor extractor = new XWPFWordExtractor(xwpfDocument)) {
+
+            String text = extractor.getText(); // 通常包含换行
+            if (text == null || text.isBlank()) {
+                return "<div></div>";
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("<div>");
+
+            // 用换行做段落，保留一定结构方便前端展示
+            String[] lines = text.split("\\R");
+            for (String line : lines) {
+                if (line == null) {
+                    continue;
+                }
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                sb.append("<p>").append(escapeHtml(trimmed)).append("</p>");
+            }
+
+            sb.append("</div>");
+            return sb.toString();
+        }
+    }
+
+    private String escapeHtml(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;");
+    }
+
+    /**
+     * 将 .pdf 转换为“基础 HTML”（用于预览/差异算法 Token 化）
+     *
+     * 说明：这里优先提取文字层生成段落 HTML；如果你的 PDF 是纯扫描件，可能需要 OCR 才能得到更多可比内容。
+     */
+    public String convertPdfToHtml(InputStream inputStream) {
+        try {
+            byte[] bytes = inputStream.readAllBytes();
+            try (PDDocument pdf = Loader.loadPDF(bytes)) {
+                PDFTextStripper stripper = new PDFTextStripper();
+                String text = stripper.getText(pdf);
+                if (text == null || text.isBlank()) {
+                    return "<div></div>";
+                }
+
+                StringBuilder sb = new StringBuilder();
+                sb.append("<div>");
+                String[] lines = text.split("\\R");
+                for (String line : lines) {
+                    if (line == null) {
+                        continue;
+                    }
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) {
+                        continue;
+                    }
+                    sb.append("<p>").append(escapeHtml(trimmed)).append("</p>");
+                }
+                sb.append("</div>");
+                return sb.toString();
+            }
+        } catch (Exception e) {
+            log.error("PDF转HTML失败", e);
             throw new RuntimeException("文件解析失败: " + e.getMessage());
         }
     }

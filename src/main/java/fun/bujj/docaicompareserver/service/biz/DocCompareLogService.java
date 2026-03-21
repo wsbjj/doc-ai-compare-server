@@ -11,6 +11,7 @@ import fun.bujj.docaicompareserver.model.vo.DocCompareLogVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -90,23 +91,49 @@ public class DocCompareLogService extends ServiceImpl<DocCompareLogMapper, DocCo
     }
 
     /**
-     * 获取最近动态 (MyBatis-Plus-Join 实现)
+     * 获取最近动态。
+     *
+     * <p>
+     * 文件名优先使用表中快照 {@code base_file_name}/{@code compare_file_name}（流式比对落库时已写入）。
+     * 历史数据若快照为空，再按 docId 关联 {@link DocFileRecord} 补全；仍无则给可读占位文案。
      */
     public List<DocCompareLogVO> getRecentActivity(int limit) {
-        // 核心逻辑：这里调用 selectJoinList 需要 Mapper 继承 MPJBaseMapper
-        return baseMapper.selectJoinList(DocCompareLogVO.class, new MPJLambdaWrapper<DocCompareLog>()
-                .selectAll(DocCompareLog.class) // 查询主表所有字段
-
-                // Join 1: 基准文档 (别名 f1)
-                .leftJoin(DocFileRecord.class, "f1", DocFileRecord::getId, DocCompareLog::getBaseDocId)
-                .selectAs("f1", DocFileRecord::getFileName, DocCompareLogVO::getBaseFileName)
-
-                // Join 2: 对比文档 (别名 f2)
-                .leftJoin(DocFileRecord.class, "f2", DocFileRecord::getId, DocCompareLog::getCompareDocId)
-                .selectAs("f2", DocFileRecord::getFileName, DocCompareLogVO::getCompareFileName)
-
+        List<DocCompareLogVO> list = baseMapper.selectJoinList(DocCompareLogVO.class, new MPJLambdaWrapper<DocCompareLog>()
+                .selectAll(DocCompareLog.class)
                 .orderByDesc(DocCompareLog::getCreateTime)
                 .last("LIMIT " + limit));
+        fillMissingDisplayFileNames(list);
+        return list;
+    }
+
+    private void fillMissingDisplayFileNames(List<DocCompareLogVO> list) {
+        if (list == null || list.isEmpty()) {
+            return;
+        }
+        for (DocCompareLogVO vo : list) {
+            if (!StringUtils.hasText(vo.getBaseFileName())) {
+                vo.setBaseFileName(lookupFileNameOrPlaceholder(vo.getBaseDocId(), "基准"));
+            }
+            if (!StringUtils.hasText(vo.getCompareFileName())) {
+                vo.setCompareFileName(lookupFileNameOrPlaceholder(vo.getCompareDocId(), "对比"));
+            }
+        }
+    }
+
+    private String lookupFileNameOrPlaceholder(String docId, String roleLabel) {
+        if (!StringUtils.hasText(docId)) {
+            return "未命名" + roleLabel + "文档";
+        }
+        if (!docId.startsWith("TEMP_")) {
+            DocFileRecord rec = docFileRecordMapper.selectById(docId);
+            if (rec != null && StringUtils.hasText(rec.getFileName())) {
+                return rec.getFileName();
+            }
+        }
+        if (docId.startsWith("TEMP_")) {
+            return roleLabel + "文档(未入库 " + docId + ")";
+        }
+        return roleLabel + "文档(" + docId.substring(0, Math.min(12, docId.length())) + "…)";
     }
 
     /**
@@ -131,6 +158,10 @@ public class DocCompareLogService extends ServiceImpl<DocCompareLogMapper, DocCo
         if (entity.getCreateTime() == null) {
             entity.setCreateTime(java.time.LocalDateTime.now());
         }
+
+        // 1.2 文件名快照（仪表盘展示）；优先 DTO 上传名，否则按已入库 docId 查库
+        entity.setBaseFileName(resolveSnapshotFileName(dto.getBaseDocId(), dto.getBaseFileName()));
+        entity.setCompareFileName(resolveSnapshotFileName(dto.getCompareDocId(), dto.getCompareFileName()));
 
         // 2. 核心算法：自动计算节省工时
         // 公式：(总字数 / 人类阅读速度 500字每分) / 60分钟 = 小时
@@ -162,5 +193,16 @@ public class DocCompareLogService extends ServiceImpl<DocCompareLogMapper, DocCo
             log.info("🔍 [自动关联] 发现文件已入库: hash={} -> id={}", fileHash, existingId);
         }
         return existingId;
+    }
+
+    private String resolveSnapshotFileName(String docId, String uploadHintName) {
+        if (StringUtils.hasText(uploadHintName)) {
+            return uploadHintName.trim();
+        }
+        if (!StringUtils.hasText(docId) || docId.startsWith("TEMP_")) {
+            return null;
+        }
+        DocFileRecord rec = docFileRecordMapper.selectById(docId);
+        return rec != null && StringUtils.hasText(rec.getFileName()) ? rec.getFileName() : null;
     }
 }

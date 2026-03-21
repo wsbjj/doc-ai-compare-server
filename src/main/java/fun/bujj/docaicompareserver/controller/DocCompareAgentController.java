@@ -17,6 +17,7 @@ import org.springframework.web.multipart.MultipartFile;
 import reactor.core.publisher.Flux;
 
 import java.io.IOException;
+import java.util.UUID;
 
 @Slf4j
 @RestController
@@ -68,13 +69,15 @@ public class DocCompareAgentController {
             // 现阶段：直接一次性返回结果，再以流的方式拆分推送详情，兼容前端 SSE 体验
             DocCompareResponseVO vo = orchestrator.compareViaAgent(resourceA, resourceB);
 
+            String traceId = UUID.randomUUID().toString();
+            log.info("Agent 流式比对 traceId={}", traceId);
             Flux<StreamEventDTO> flux = Flux.create(sink -> {
-                sink.next(new StreamEventDTO("INFO", "Agent 初始化完成，开始比对"));
-                sink.next(new StreamEventDTO("SUMMARY", vo.getGlobalVectorSimilarity()));
+                sink.next(StreamEventDTO.of(traceId, "INFO", "Agent 初始化完成，开始比对"));
+                sink.next(StreamEventDTO.of(traceId, "SUMMARY", vo.getGlobalVectorSimilarity()));
                 if (vo.getDetails() != null) {
-                    vo.getDetails().forEach(detail -> sink.next(new StreamEventDTO("DETAIL", detail)));
+                    vo.getDetails().forEach(detail -> sink.next(StreamEventDTO.of(traceId, "DETAIL", detail)));
                 }
-                sink.next(new StreamEventDTO("DONE", "完成"));
+                sink.next(StreamEventDTO.of(traceId, "DONE", "完成"));
                 sink.complete();
             });
 

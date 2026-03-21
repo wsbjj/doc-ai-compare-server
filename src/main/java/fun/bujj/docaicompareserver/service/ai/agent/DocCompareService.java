@@ -13,6 +13,7 @@ import fun.bujj.docaicompareserver.model.vo.DocCompareResponseVO;
 import fun.bujj.docaicompareserver.common.utils.DocumentLoaderUtils;
 import fun.bujj.docaicompareserver.common.utils.TextUtils;
 import fun.bujj.docaicompareserver.common.utils.VectorMathUtils;
+import fun.bujj.docaicompareserver.config.DocCompareStreamExecutorConfig;
 import fun.bujj.docaicompareserver.service.biz.DocCompareLogService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -22,10 +23,12 @@ import org.springframework.ai.chat.prompt.PromptTemplate;
 import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
 import org.springframework.util.DigestUtils;
+import org.springframework.util.StringUtils;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
 
@@ -34,9 +37,17 @@ import java.net.SocketException;
 import java.math.BigDecimal;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+/**
+ * 文档比对核心服务。
+ *
+ * <p>
+ * <b>并发安全：</b>不在此单例中保存「当前请求/当前比对」等可变状态；流式结果仅通过 {@link reactor.core.publisher.FluxSink}
+ * 向下游推送，且后台任务运行在专用线程池 {@link DocCompareStreamExecutorConfig}，避免与全局 ForkJoinPool 混用。
+ */
 @Slf4j
 @Service
 @RequiredArgsConstructor
@@ -46,6 +57,9 @@ public class DocCompareService {
     private final ChatClient.Builder chatClientBuilder;
 
     private final DocCompareLogService docCompareLogService;
+
+    @Qualifier(DocCompareStreamExecutorConfig.BEAN_NAME)
+    private final Executor docCompareStreamExecutor;
 
     // 相似度阈值 (低于此值的片段不进行 AI 对比)
     private static final double SIMILARITY_THRESHOLD = 0.78;
@@ -100,17 +114,19 @@ public class DocCompareService {
      */
     public Flux<StreamEventDTO> compareStream(String idA, Resource resourceA, String idB, Resource resourceB) {
         return Flux.<StreamEventDTO>create(sink -> {
+            String traceId = UUID.randomUUID().toString();
             CompletableFuture.runAsync(() -> {
                 long startTime = System.currentTimeMillis();
                 try {
-                    sink.next(new StreamEventDTO("INFO", "正在解析文档内容..."));
+                    log.info("流式比对开始 traceId={}, idA={}, idB={}", traceId, idA, idB);
+                    sink.next(StreamEventDTO.of(traceId, "INFO", "正在解析文档内容..."));
 
                     List<Document> chunksA = DocumentLoaderUtils.loadAndSplit(resourceA);
                     List<Document> chunksB = DocumentLoaderUtils.loadAndSplit(resourceB);
-                    sink.next(new StreamEventDTO("INFO",
+                    sink.next(StreamEventDTO.of(traceId, "INFO",
                             String.format("文档解析完成，共切分为 A:%d / B:%d 个片段", chunksA.size(), chunksB.size())));
 
-                    sink.next(new StreamEventDTO("INFO", "正在进行向量化计算..."));
+                    sink.next(StreamEventDTO.of(traceId, "INFO", "正在进行向量化计算..."));
                     List<float[]> vectorsA = embedDocuments(chunksA);
                     List<float[]> vectorsB = embedDocuments(chunksB);
 
@@ -125,31 +141,34 @@ public class DocCompareService {
                             .globalVectorSimilarity(globalScore * 100)
                             .totalSimilarSegments(allPairs.size())
                             .build();
-                    sink.next(new StreamEventDTO("SUMMARY", summary));
-                    sink.next(new StreamEventDTO("INFO",
+                    sink.next(StreamEventDTO.of(traceId, "SUMMARY", summary));
+                    sink.next(StreamEventDTO.of(traceId, "INFO",
                             String.format("发现 %d 组相似片段，开始 AI 深度分析...", allPairs.size())));
 
                     List<AiComparisonResultDTO> resultCollector = new ArrayList<>();
                     if (!allPairs.isEmpty()) {
-                        streamBatchAnalyze(allPairs, sink, resultCollector);
+                        streamBatchAnalyze(traceId, allPairs, sink, resultCollector);
                     } else {
-                        sink.next(new StreamEventDTO("INFO", "未发现足够相似的片段，无需 AI 介入。"));
+                        sink.next(StreamEventDTO.of(traceId, "INFO", "未发现足够相似的片段，无需 AI 介入。"));
                     }
 
                     // 计算总字数并落库（使用真实ID）
                     int totalWords = chunksA.stream().mapToInt(d -> Objects.requireNonNull(d.getText()).length()).sum()
                             + chunksB.stream().mapToInt(d -> Objects.requireNonNull(d.getText()).length()).sum();
-                    saveToDatabase(idA, idB, startTime, totalWords, globalScore, resultCollector);
-                    sink.next(new StreamEventDTO("INFO", "✓ 对比结果已保存到数据库"));
+                    String uploadNameA = uploadOriginalFileName(resourceA);
+                    String uploadNameB = uploadOriginalFileName(resourceB);
+                    saveToDatabase(idA, idB, startTime, totalWords, globalScore, resultCollector, uploadNameA,
+                            uploadNameB);
+                    sink.next(StreamEventDTO.of(traceId, "INFO", "✓ 对比结果已保存到数据库"));
 
-                    sink.next(new StreamEventDTO("DONE", "对比流程结束"));
+                    sink.next(StreamEventDTO.of(traceId, "DONE", "对比流程结束"));
                     sink.complete();
 
                 } catch (Exception e) {
-                    log.error("流式处理发生异常", e);
+                    log.error("流式处理发生异常 traceId={}", traceId, e);
                     sink.error(e);
                 }
-            });
+            }, docCompareStreamExecutor);
         });
     }
 
@@ -188,10 +207,12 @@ public class DocCompareService {
      * [新增] 组装数据并调用 LogService 落库
      */
     private void saveToDatabase(String idA, String idB, long startTime, int totalWords, double vectorScore,
-            List<AiComparisonResultDTO> aiResults) {
+            List<AiComparisonResultDTO> aiResults, String uploadFileNameA, String uploadFileNameB) {
         DocCompareSaveDTO saveDTO = new DocCompareSaveDTO();
         saveDTO.setBaseDocId(idA);
         saveDTO.setCompareDocId(idB);
+        saveDTO.setBaseFileName(uploadFileNameA);
+        saveDTO.setCompareFileName(uploadFileNameB);
         saveDTO.setProcessTimeMs((int) (System.currentTimeMillis() - startTime));
         saveDTO.setTotalWords(totalWords);
 
@@ -235,13 +256,27 @@ public class DocCompareService {
 
         // 调用之前写好的 Service (它会自动计算工时)
         docCompareLogService.saveCompareResult(saveDTO);
-        log.info("对比结果已自动落库: idA={}, idB={}, risk={}", idA, idB, riskLevel);
+        log.info("对比结果已自动落库: idA={}, idB={}, risk={}, fileA={}, fileB={}", idA, idB, riskLevel,
+                uploadFileNameA, uploadFileNameB);
+    }
+
+    /** 流式接口里 ByteArrayResource 会重写 getFilename，用于仪表盘文件名快照 */
+    private static String uploadOriginalFileName(Resource resource) {
+        if (resource == null) {
+            return null;
+        }
+        try {
+            String n = resource.getFilename();
+            return StringUtils.hasText(n) ? n.trim() : null;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /**
      * [修改] streamBatchAnalyze 方法签名，增加了 resultCollector 用于收集数据
      */
-    private void streamBatchAnalyze(List<SegmentPair> allPairs,
+    private void streamBatchAnalyze(String traceId, List<SegmentPair> allPairs,
             FluxSink<StreamEventDTO> sink,
             List<AiComparisonResultDTO> resultCollector) {
         int totalSize = allPairs.size();
@@ -254,7 +289,7 @@ public class DocCompareService {
 
             try {
                 // 通知前端
-                sink.next(new StreamEventDTO("INFO",
+                sink.next(StreamEventDTO.of(traceId, "INFO",
                         String.format("正在 AI 分析 %d/%d...", currentBatch, (totalSize + BATCH_SIZE - 1) / BATCH_SIZE)));
 
                 List<AiComparisonResultDTO> batchResults = callAiForBatch(batchPairs);
@@ -280,7 +315,7 @@ public class DocCompareService {
                                     .riskLevel(aiRes.getSimilarityScore() < 60 ? "HIGH_RISK" : "NORMAL")
                                     .build();
 
-                            sink.next(new StreamEventDTO("DETAIL", analysisVO));
+                            sink.next(StreamEventDTO.of(traceId, "DETAIL", analysisVO));
                         }
                     }
                 }

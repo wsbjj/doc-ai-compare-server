@@ -26,7 +26,34 @@ public class DocPreviewController {
     @PostMapping("/raw")
     public Result<DocPreviewVO> previewRawDoc(@RequestParam("file") MultipartFile file) {
         try {
-            String html = docPreviewService.convertDocToHtml(file.getInputStream());
+            String name = file.getOriginalFilename();
+            String contentType = file.getContentType();
+
+            // 兜底：有些上传场景可能导致 originalFilename 为 null
+            if (name == null && contentType != null) {
+                String ct = contentType.toLowerCase();
+                if (ct.contains("pdf")) {
+                    name = "upload.pdf";
+                } else if (ct.contains("openxmlformats-officedocument.wordprocessingml.document")) {
+                    name = "upload.docx";
+                } else if (ct.contains("word")) {
+                    name = "upload.doc";
+                }
+            }
+
+            if (name != null) {
+                String lower = name.toLowerCase();
+                if (!lower.endsWith(".doc") && !lower.endsWith(".docx") && !lower.endsWith(".pdf")) {
+                    return Result.error("文件格式错误：当前仅支持 .doc / .docx / .pdf");
+                }
+            }
+
+            String html;
+            if (name != null && name.toLowerCase().endsWith(".pdf")) {
+                html = docPreviewService.convertPdfToHtml(file.getInputStream());
+            } else {
+                html = docPreviewService.convertWordToHtml(file.getInputStream(), name);
+            }
 
             // 封装 VO
             DocPreviewVO vo = DocPreviewVO.builder()
@@ -54,18 +81,52 @@ public class DocPreviewController {
         // 简单的格式校验
         String nameA = fileA.getOriginalFilename();
         String nameB = fileB.getOriginalFilename();
-        if (nameA != null && !nameA.toLowerCase().endsWith(".doc")) {
-            return Result.error("文件A格式错误：当前仅支持 .doc 格式 (Word 97-2003)");
+
+        String contentTypeA = fileA.getContentType();
+        String contentTypeB = fileB.getContentType();
+
+        // 兜底：有些上传场景可能导致 originalFilename 为 null
+        if (nameA == null && contentTypeA != null) {
+            String ct = contentTypeA.toLowerCase();
+            if (ct.contains("pdf")) {
+                nameA = "uploadA.pdf";
+            } else if (ct.contains("openxmlformats-officedocument.wordprocessingml.document")) {
+                nameA = "uploadA.docx";
+            } else if (ct.contains("word")) {
+                nameA = "uploadA.doc";
+            }
         }
-        if (nameB != null && !nameB.toLowerCase().endsWith(".doc")) {
-            return Result.error("文件B格式错误：当前仅支持 .doc 格式 (Word 97-2003)");
+        if (nameB == null && contentTypeB != null) {
+            String ct = contentTypeB.toLowerCase();
+            if (ct.contains("pdf")) {
+                nameB = "uploadB.pdf";
+            } else if (ct.contains("openxmlformats-officedocument.wordprocessingml.document")) {
+                nameB = "uploadB.docx";
+            } else if (ct.contains("word")) {
+                nameB = "uploadB.doc";
+            }
+        }
+
+        if (nameA != null) {
+            String lowerA = nameA.toLowerCase();
+            if (!lowerA.endsWith(".doc") && !lowerA.endsWith(".docx") && !lowerA.endsWith(".pdf")) {
+                return Result.error("文件A格式错误：当前仅支持 .doc / .docx / .pdf");
+            }
+        }
+        if (nameB != null) {
+            String lowerB = nameB.toLowerCase();
+            if (!lowerB.endsWith(".doc") && !lowerB.endsWith(".docx") && !lowerB.endsWith(".pdf")) {
+                return Result.error("文件B格式错误：当前仅支持 .doc / .docx / .pdf");
+            }
         }
 
         try {
             // 调用 Service 生成 Diff HTML
             String resultHtml = docDiffService.compareDocFiles(
                     fileA.getInputStream(),
-                    fileB.getInputStream());
+                    nameA,
+                    fileB.getInputStream(),
+                    nameB);
 
             // 封装 VO
             DocDiffVO vo = DocDiffVO.builder()

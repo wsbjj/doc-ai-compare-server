@@ -25,8 +25,8 @@ public class RerankService {
     @Value("${spring.ai.openai.base-url}")
     private String baseUrl;
 
-    // 指定模型
-    private static final String RERANK_MODEL = "Qwen/Qwen3-Reranker-0.6B";
+    @Value("${spring.ai.rerank.model:Qwen/Qwen3-Reranker-0.6B}")
+    private String rerankModel;
 
     /**
      * 对文档列表进行重排序
@@ -51,7 +51,7 @@ public class RerankService {
 
             // 【修改】使用 RerankRequestDTO
             RerankRequestDTO request = RerankRequestDTO.builder()
-                    .model(RERANK_MODEL)
+                    .model(rerankModel)
                     .query(query)
                     .documents(docTexts)
                     .topN(initialDocs.size())

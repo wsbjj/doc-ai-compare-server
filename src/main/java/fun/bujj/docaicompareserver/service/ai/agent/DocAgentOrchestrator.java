@@ -15,6 +15,9 @@ import java.util.stream.Collectors;
 /**
  * 编排层：准备片段，调用 CompareAgentTools 实际完成比对。
  * 先不强依赖模型“主动函数调用”，而是直接调用工具，保证可用性。
+ *
+ * <p>
+ * 无请求级可变字段，入参 {@link Resource} 由调用方提供，可多线程并发安全调用。
  */
 @Service
 @RequiredArgsConstructor

@@ -17,6 +17,26 @@ public class CasProperties {
      */
     private String serviceUrl;
 
+    /**
+     * 登录路径，例如：/login
+     */
+    private String loginPath = "/login";
+
+    /**
+     * 退出路径，例如：/logout
+     */
+    private String logoutPath = "/logout";
+
+    /**
+     * 票据校验路径，例如：/serviceValidate
+     */
+    private String serviceValidatePath = "/serviceValidate";
+
+    /**
+     * 在线状态检测路径，例如：/login/userOnlineDetect
+     */
+    private String userOnlineDetectPath = "/login/userOnlineDetect";
+
     public String getServerUrl() {
         return serverUrl;
     }
@@ -31,6 +51,38 @@ public class CasProperties {
 
     public void setServiceUrl(String serviceUrl) {
         this.serviceUrl = serviceUrl;
+    }
+
+    public String getLoginPath() {
+        return loginPath;
+    }
+
+    public void setLoginPath(String loginPath) {
+        this.loginPath = loginPath;
+    }
+
+    public String getLogoutPath() {
+        return logoutPath;
+    }
+
+    public void setLogoutPath(String logoutPath) {
+        this.logoutPath = logoutPath;
+    }
+
+    public String getServiceValidatePath() {
+        return serviceValidatePath;
+    }
+
+    public void setServiceValidatePath(String serviceValidatePath) {
+        this.serviceValidatePath = serviceValidatePath;
+    }
+
+    public String getUserOnlineDetectPath() {
+        return userOnlineDetectPath;
+    }
+
+    public void setUserOnlineDetectPath(String userOnlineDetectPath) {
+        this.userOnlineDetectPath = userOnlineDetectPath;
     }
 }
 

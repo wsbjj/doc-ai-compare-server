@@ -1,9 +1,13 @@
 package fun.bujj.docaicompareserver.service.ai.rag;
 
+import fun.bujj.docaicompareserver.common.security.LoginIdProvider;
+import fun.bujj.docaicompareserver.config.properties.AppRedisProperties;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.util.StringUtils;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -21,7 +25,7 @@ import java.util.concurrent.TimeUnit;
  * </ul>
  *
  * <p>
- * Key 格式：{@code parent_doc:{docId}:{parentIndex}}
+ * Key 由 {@link #buildKey(String, int)} 统一生成，可通过 {@code app.redis.*} 增加环境前缀或登录用户维度，避免多租户/多环境共 Redis 时互相覆盖。
  */
 @Slf4j
 @Component
@@ -29,9 +33,11 @@ import java.util.concurrent.TimeUnit;
 public class ParentDocumentStore {
 
     private final StringRedisTemplate stringRedisTemplate;
+    private final AppRedisProperties appRedisProperties;
+    private final LoginIdProvider loginIdProvider;
 
-    /** Redis key 前缀 */
-    private static final String KEY_PREFIX = "parent_doc:";
+    /** 逻辑段前缀（在全局 keyPrefix 之后） */
+    private static final String PARENT_SEGMENT = "parent_doc:";
 
     /** 父文档 TTL：30 天 */
     private static final long TTL_DAYS = 30;
@@ -59,7 +65,21 @@ public class ParentDocumentStore {
     public String getParentChunk(String parentKey) {
         if (parentKey == null || parentKey.isBlank())
             return null;
-        return stringRedisTemplate.opsForValue().get(parentKey);
+        try {
+            return stringRedisTemplate.opsForValue().get(parentKey);
+        } catch (RedisConnectionFailureException e) {
+            log.warn("Redis 不可达，跳过父文档加载（搜索仍返回向量命中的子块文本）。key={}, err={}",
+                    parentKey, e.getMessage());
+            return null;
+        } catch (org.springframework.data.redis.RedisSystemException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof java.net.ConnectException || (cause != null && cause.getMessage() != null
+                    && cause.getMessage().contains("Connection refused"))) {
+                log.warn("Redis 连接被拒绝，跳过父文档加载。key={}, err={}", parentKey, e.getMessage());
+                return null;
+            }
+            throw e;
+        }
     }
 
     /**
@@ -78,13 +98,46 @@ public class ParentDocumentStore {
     }
 
     /**
-     * 构建父文档的 Redis key
+     * 构建父文档的 Redis key（与写入 metadata 的 parent_key 必须一致）
      *
      * @param docId       文档 ID
      * @param parentIndex 父文档块索引
      * @return Redis key 字符串
      */
     public String buildKey(String docId, int parentIndex) {
-        return KEY_PREFIX + docId + ":" + parentIndex;
+        String prefix = normalizePrefix(appRedisProperties.getKeyPrefix());
+        StringBuilder sb = new StringBuilder();
+        if (!prefix.isEmpty()) {
+            sb.append(prefix);
+        }
+        sb.append(PARENT_SEGMENT);
+        if (appRedisProperties.isParentKeysIncludeLoginId()) {
+            String uid = loginIdProvider.currentLoginId().orElse("_anon");
+            sb.append(sanitizeKeySegment(uid)).append(':');
+        }
+        sb.append(docId).append(':').append(parentIndex);
+        return sb.toString();
+    }
+
+    private static String normalizePrefix(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return "";
+        }
+        String p = raw.trim();
+        if (!p.endsWith(":")) {
+            p = p + ":";
+        }
+        return p;
+    }
+
+    /** Redis key 中避免冒号、空白等破坏分段语义 */
+    private static String sanitizeKeySegment(String s) {
+        if (s == null || s.isBlank()) {
+            return "_anon";
+        }
+        return s.replace(':', '_')
+                .replace(' ', '_')
+                .replace('/', '_')
+                .replace('\\', '_');
     }
 }
