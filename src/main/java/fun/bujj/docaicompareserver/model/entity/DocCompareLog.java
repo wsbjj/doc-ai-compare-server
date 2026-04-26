@@ -82,4 +82,9 @@ public class DocCompareLog implements Serializable {
     @Schema(description = "对比文件名 (快照)")
     @TableField("compare_file_name")
     private String compareFileName;
+
+    /** MinIO 对象键，如 compare-report/{id}.pdf；为空表示未生成或失败 */
+    @Schema(description = "对比报告 PDF 在 MinIO 中的 object key")
+    @TableField("report_pdf_object")
+    private String reportPdfObject;
 }

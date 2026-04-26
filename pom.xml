@@ -160,6 +160,19 @@
         </dependency>
 
         <dependency>
+            <groupId>io.github.openhtmltopdf</groupId>
+            <artifactId>openhtmltopdf-pdfbox</artifactId>
+            <version>1.1.36</version>
+        </dependency>
+
+        <!-- 内置 Noto Sans SC（OFL），classpath: fonts/ttf/NotoSansSC/NotoSansSC-Regular.ttf，无需外网下载 -->
+        <dependency>
+            <groupId>com.helger.font</groupId>
+            <artifactId>ph-fonts-noto-sans-sc</artifactId>
+            <version>5.0.4</version>
+        </dependency>
+
+        <dependency>
             <groupId>io.minio</groupId>
             <artifactId>minio</artifactId>
             <version>8.6.0</version>

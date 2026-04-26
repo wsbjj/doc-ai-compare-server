@@ -73,8 +73,10 @@ src/main/java/fun/bujj/docaicompareserver/
 │       ├── FileSimilarityVO.java        # 文件相似度VO
 │       └── UploadResultVO.java          # 上传结果VO
 └── service/                             # 服务层
+    ├── MinioService.java                # MinIO 上传/预签名（含对比报告 PDF）
     ├── biz/                             # 业务服务
     │   ├── DocCompareLogService.java    # 对比记录服务
+    │   ├── CompareReportPdfService.java # 对比报告 HTML→PDF（classpath 中文字体）
     │   ├── DocDiffService.java          # 差异对比服务
     │   └── DocPreviewService.java       # 文档预览服务
     └── ai/                              # AI相关服务
@@ -109,7 +111,30 @@ src/main/java/fun/bujj/docaicompareserver/
 3. 计算全局相似度（向量余弦相似度）
 4. 寻找相似片段对（阈值 0.78）
 5. AI 深度分析（调用 LLM 进行语义比对）
-6. 结果落库与效能统计
+6. 结果落库与效能统计；生成对比报告 PDF，上传 MinIO，并在 `doc_compare_log.report_pdf_object` 写入对象键
+
+#### 对比报告 PDF 与中文字体（离线，无网络下载）
+
+**相关代码**：`service/biz/CompareReportPdfService.java`（openhtmltopdf）、`service/MinioService.java`（上传）、`controller/DocCompareLogController.java`（预签名下载接口）。
+
+**字体来源（仅 classpath，不从外网拉取）**：
+
+1. **本模块资源**：将 Noto Sans SC **静态**字体放到 `src/main/resources/fonts/`，文件名须与代码中的候选路径**完全一致**（区分大小写），例如：
+   - `fonts/NotoSansSC-Regular.ttf`（推荐）
+   - `fonts/NotoSansSC-Regular.otf`
+   - `fonts/NotoSansCJKsc-Regular.otf`
+   - `fonts/NotoSansSC[wght].ttf`（Google 可变字体常见默认文件名；PDF 嵌入更推荐使用上面的 **Regular** 静态字重文件）
+2. **Maven 依赖内置**：`pom.xml` 中 `com.helger.font:ph-fonts-noto-sans-sc` 会在 jar 内提供 `fonts/ttf/NotoSansSC/NotoSansSC-Regular.ttf`（约增加数十 MB 包体）。
+
+**字体缺失时的现象与排查**：
+
+| 现象 | 可能原因 |
+|------|----------|
+| 日志出现多行 `[对比报告 PDF] 未找到可用的中文字体文件…` | 上述 classpath 路径均不存在或 `getInputStream` 失败 |
+| PDF 能下载但中文为方框、乱码或与英文重叠 | 未嵌入中文字体，属字体缺失的典型表现 |
+| `report_pdf_object` 为空 | PDF 生成或上传 MinIO 失败（需结合该次请求的 ERROR 日志） |
+
+**排查步骤**：① 本地 `mvn package` 后执行 `jar tf target/*.jar | findstr /i NotoSans`（Linux/macOS 用 `jar tf … \| grep -i noto`）确认字体是否打进包；② 仅改源码目录未重新打包部署时，线上仍无字体；③ 将 `logging.level.fun.bujj.docaicompareserver.service.biz.CompareReportPdfService=debug` 可看到具体哪条 classpath 读取失败。
 
 ### 2. 知识库管理 (RAG)
 
@@ -302,9 +327,13 @@ CREATE INDEX idx_create_time ON doc_file_record(create_time);
 | process_time_ms | INTEGER | 处理耗时（毫秒） |
 | token_usage | INTEGER | Token 消耗 |
 | saved_man_hours | DECIMAL(6,2) | 节省工时 |
+| create_by | VARCHAR | 操作人 ID |
+| base_file_name | VARCHAR | 基准文件名快照 |
+| compare_file_name | VARCHAR | 对比文件名快照 |
+| report_pdf_object | VARCHAR | MinIO 对象键（对比报告 PDF）；为空表示未生成或失败 |
 | create_time | TIMESTAMP | 创建时间 |
 
-**建表SQL**:
+**建表SQL**（若库表为早期版本，按需执行仓库内 `src/main/resources/sql/` 下的增量 SQL，例如 `doc_compare_log_report_pdf_object.sql`）:
 ```sql
 CREATE TABLE doc_compare_log (
     id BIGSERIAL PRIMARY KEY,
@@ -316,6 +345,10 @@ CREATE TABLE doc_compare_log (
     process_time_ms INTEGER,
     token_usage INTEGER,
     saved_man_hours DECIMAL(6,2),
+    create_by VARCHAR(64),
+    base_file_name VARCHAR(512),
+    compare_file_name VARCHAR(512),
+    report_pdf_object VARCHAR(512),
     create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -717,6 +750,10 @@ CREATE EXTENSION IF NOT EXISTS vector;
 - 减少切片数量（增大切片长度）
 - 降低 topK 值
 - 使用更短的 prompt 模板
+
+### Q5: 对比报告 PDF 中文方框或 `report_pdf_object` 为空？
+
+参见上文「对比报告 PDF 与中文字体」：确认 `fonts/` 下静态字体文件名与 classpath 候选一致、或 fat jar 内含 `ph-fonts-noto-sans-sc`；修改资源后必须重新打包部署；查看 WARN/ERROR 与 `CompareReportPdfService` 的 DEBUG 日志。
 
 ---
 

@@ -184,8 +184,10 @@ public class DocCompareLogService extends ServiceImpl<DocCompareLogMapper, DocCo
 
     /**
      * 新增：保存对比结果并计算效能指标
+     *
+     * @return 已持久化实体（含生成的主键）；失败返回 {@code null}
      */
-    public boolean saveCompareResult(DocCompareSaveDTO dto) {
+    public DocCompareLog saveCompareResult(DocCompareSaveDTO dto) {
         DocCompareLog entity = new DocCompareLog();
 
         // 1. 基础属性复制
@@ -228,7 +230,23 @@ public class DocCompareLogService extends ServiceImpl<DocCompareLogMapper, DocCo
         }
 
         // 3. 执行插入
-        return this.save(entity);
+        boolean ok = this.save(entity);
+        if (!ok) {
+            log.error("保存对比记录失败 baseDocId={} compareDocId={}", dto.getBaseDocId(), dto.getCompareDocId());
+            return null;
+        }
+        return entity;
+    }
+
+    /** 写入 MinIO 报告对象键（在 INSERT 之后、上传 PDF 成功后调用） */
+    public void updateReportPdfObject(Long id, String objectKey) {
+        if (id == null || !StringUtils.hasText(objectKey)) {
+            return;
+        }
+        lambdaUpdate()
+                .eq(DocCompareLog::getId, id)
+                .set(DocCompareLog::getReportPdfObject, objectKey.trim())
+                .update();
     }
 
     /**

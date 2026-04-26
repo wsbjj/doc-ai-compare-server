@@ -34,6 +34,8 @@ public class MinioService {
     /** 按内容去重：同字节只存一份，路径为 paper/by-sha256/{sha256} */
     private static final String PAPER_HASH_PREFIX = PAPER_PREFIX + "by-sha256/";
 
+    private static final String COMPARE_REPORT_PREFIX = "compare-report/";
+
     /**
      * 上传论文文件到 MinIO，返回存储路径（object name）
      */
@@ -69,6 +71,30 @@ public class MinioService {
                             .build());
         }
         log.info("MinIO 论文文件上传成功: {}", objectName);
+        return objectName;
+    }
+
+    /**
+     * 上传对比报告 PDF，路径为 compare-report/{logId}.pdf
+     *
+     * @return MinIO object key
+     */
+    public String uploadCompareReportPdf(long logId, byte[] pdf) throws Exception {
+        if (pdf == null || pdf.length == 0) {
+            throw new IllegalArgumentException("PDF 内容为空");
+        }
+        ensureBucket();
+        String objectName = COMPARE_REPORT_PREFIX + logId + ".pdf";
+        try (InputStream inputStream = new ByteArrayInputStream(pdf)) {
+            minioClient.putObject(
+                    PutObjectArgs.builder()
+                            .bucket(bucketName)
+                            .object(objectName)
+                            .stream(inputStream, pdf.length, -1)
+                            .contentType("application/pdf")
+                            .build());
+        }
+        log.info("MinIO 对比报告 PDF 上传成功: {}", objectName);
         return objectName;
     }
 

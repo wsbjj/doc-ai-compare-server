@@ -8,12 +8,15 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import fun.bujj.docaicompareserver.model.dto.AiComparisonResultDTO;
 import fun.bujj.docaicompareserver.model.dto.DocCompareSaveDTO;
 import fun.bujj.docaicompareserver.model.dto.StreamEventDTO;
+import fun.bujj.docaicompareserver.model.entity.DocCompareLog;
 import fun.bujj.docaicompareserver.model.vo.ComparisonSummaryVO;
 import fun.bujj.docaicompareserver.model.vo.DocCompareResponseVO;
 import fun.bujj.docaicompareserver.common.utils.DocumentLoaderUtils;
 import fun.bujj.docaicompareserver.common.utils.TextUtils;
 import fun.bujj.docaicompareserver.common.utils.VectorMathUtils;
 import fun.bujj.docaicompareserver.config.DocCompareStreamExecutorConfig;
+import fun.bujj.docaicompareserver.service.MinioService;
+import fun.bujj.docaicompareserver.service.biz.CompareReportPdfService;
 import fun.bujj.docaicompareserver.service.biz.DocCompareLogService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -57,6 +60,10 @@ public class DocCompareService {
     private final ChatClient.Builder chatClientBuilder;
 
     private final DocCompareLogService docCompareLogService;
+
+    private final CompareReportPdfService compareReportPdfService;
+
+    private final MinioService minioService;
 
     @Qualifier(DocCompareStreamExecutorConfig.BEAN_NAME)
     private final Executor docCompareStreamExecutor;
@@ -124,8 +131,11 @@ public class DocCompareService {
         String uploadNameA = uploadOriginalFileName(resourceA);
         String uploadNameB = uploadOriginalFileName(resourceB);
         String createBy = StringUtils.hasText(ownerLoginId) ? ownerLoginId.trim() : null;
+        List<DocCompareResponseVO.SegmentAnalysis> reportSegs = response.getDetails() != null
+                ? response.getDetails()
+                : List.of();
         saveToDatabase(idA, idB, startTimeMs, totalWords, globalScore01, aiResults, uploadNameA, uploadNameB,
-                createBy);
+                createBy, reportSegs, response.getGlobalVectorSimilarity(), response.getTotalSimilarSegments());
     }
 
     private static List<AiComparisonResultDTO> mapSyncDetailsToAiResults(DocCompareResponseVO response) {
@@ -184,8 +194,9 @@ public class DocCompareService {
                             String.format("发现 %d 组相似片段，开始 AI 深度分析...", allPairs.size())));
 
                     List<AiComparisonResultDTO> resultCollector = new ArrayList<>();
+                    List<DocCompareResponseVO.SegmentAnalysis> segmentRows = new ArrayList<>();
                     if (!allPairs.isEmpty()) {
-                        streamBatchAnalyze(traceId, allPairs, sink, resultCollector);
+                        streamBatchAnalyze(traceId, allPairs, sink, resultCollector, segmentRows);
                     } else {
                         sink.next(StreamEventDTO.of(traceId, "INFO", "未发现足够相似的片段，无需 AI 介入。"));
                     }
@@ -196,7 +207,7 @@ public class DocCompareService {
                     String uploadNameA = uploadOriginalFileName(resourceA);
                     String uploadNameB = uploadOriginalFileName(resourceB);
                     saveToDatabase(idA, idB, startTime, totalWords, globalScore, resultCollector, uploadNameA,
-                            uploadNameB, createBy);
+                            uploadNameB, createBy, segmentRows, globalScore * 100.0, allPairs.size());
                     sink.next(StreamEventDTO.of(traceId, "INFO", "✓ 对比结果已保存到数据库"));
 
                     sink.next(StreamEventDTO.of(traceId, "DONE", "对比流程结束"));
@@ -246,7 +257,10 @@ public class DocCompareService {
      */
     private void saveToDatabase(String idA, String idB, long startTime, int totalWords, double vectorScore,
             List<AiComparisonResultDTO> aiResults, String uploadFileNameA, String uploadFileNameB,
-            String createBy) {
+            String createBy,
+            List<DocCompareResponseVO.SegmentAnalysis> reportSegments,
+            double globalVectorSimilarityPercent,
+            int totalSimilarSegments) {
         DocCompareSaveDTO saveDTO = new DocCompareSaveDTO();
         saveDTO.setBaseDocId(idA);
         saveDTO.setCompareDocId(idB);
@@ -296,10 +310,25 @@ public class DocCompareService {
         saveDTO.setRiskLevel(riskLevel);
         saveDTO.setResultSummary(TextUtils.limitText(summary, 500)); // 防止字段溢出
 
-        // 调用之前写好的 Service (它会自动计算工时)
-        docCompareLogService.saveCompareResult(saveDTO);
-        log.info("对比结果已自动落库: idA={}, idB={}, risk={}, fileA={}, fileB={}", idA, idB, riskLevel,
-                uploadFileNameA, uploadFileNameB);
+        DocCompareLog saved = docCompareLogService.saveCompareResult(saveDTO);
+        if (saved == null || saved.getId() == null) {
+            log.error("对比结果落库失败，跳过 PDF: idA={}, idB={}", idA, idB);
+            return;
+        }
+        log.info("对比结果已自动落库: id={}, idA={}, idB={}, risk={}, fileA={}, fileB={}", saved.getId(), idA, idB,
+                riskLevel, uploadFileNameA, uploadFileNameB);
+
+        List<DocCompareResponseVO.SegmentAnalysis> segs =
+                reportSegments != null ? reportSegments : List.of();
+        try {
+            byte[] pdf = compareReportPdfService.buildPdf(saved, segs, globalVectorSimilarityPercent,
+                    totalSimilarSegments);
+            String objectKey = minioService.uploadCompareReportPdf(saved.getId(), pdf);
+            docCompareLogService.updateReportPdfObject(saved.getId(), objectKey);
+            log.info("对比报告 PDF 已上传 logId={} object={}", saved.getId(), objectKey);
+        } catch (Exception e) {
+            log.warn("对比报告 PDF 生成或上传失败 logId={}", saved.getId(), e);
+        }
     }
 
     /** 流式接口里 ByteArrayResource 会重写 getFilename，用于仪表盘文件名快照 */
@@ -320,7 +349,8 @@ public class DocCompareService {
      */
     private void streamBatchAnalyze(String traceId, List<SegmentPair> allPairs,
             FluxSink<StreamEventDTO> sink,
-            List<AiComparisonResultDTO> resultCollector) {
+            List<AiComparisonResultDTO> resultCollector,
+            List<DocCompareResponseVO.SegmentAnalysis> segmentCollector) {
         int totalSize = allPairs.size();
 
         for (int i = 0; i < totalSize; i += BATCH_SIZE) {
@@ -357,6 +387,7 @@ public class DocCompareService {
                                     .riskLevel(aiRes.getSimilarityScore() < 60 ? "HIGH_RISK" : "NORMAL")
                                     .build();
 
+                            segmentCollector.add(analysisVO);
                             sink.next(StreamEventDTO.of(traceId, "DETAIL", analysisVO));
                         }
                     }
