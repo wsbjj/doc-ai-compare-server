@@ -40,6 +40,13 @@ public class PaperQualityReport {
         private String severity;
         /** 维度：PLAGIARISM / LOGIC / COMPLIANCE */
         private String dimension;
+        /** 具体问题：哪里不对（与 suggestion 至少填其一；优先二者都填） */
+        private String problem;
+        /** 可操作的修改建议：怎么改 */
+        private String suggestion;
+        /** 补充说明：依据、示例、注意事项等（可选，宜比 suggestion 更细） */
+        private String detail;
+        /** 兼容旧版：仅有一段文字时由前端拆分展示 */
         private String description;
     }
 

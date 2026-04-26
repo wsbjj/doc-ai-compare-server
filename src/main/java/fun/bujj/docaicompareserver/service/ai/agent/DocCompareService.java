@@ -109,16 +109,54 @@ public class DocCompareService {
     }
 
     /**
+     * 同步对比完成后落库（与流式路径共用 {@link #saveToDatabase}）。
+     * <p>
+     * 会再次解析文档以统计总字数，与流式落库口径一致。
+     */
+    public void persistSyncCompareLog(String idA, String idB, DocCompareResponseVO response,
+            Resource resourceA, Resource resourceB, long startTimeMs, String ownerLoginId) throws IOException {
+        List<Document> chunksA = DocumentLoaderUtils.loadAndSplit(resourceA);
+        List<Document> chunksB = DocumentLoaderUtils.loadAndSplit(resourceB);
+        int totalWords = chunksA.stream().mapToInt(d -> Objects.requireNonNull(d.getText()).length()).sum()
+                + chunksB.stream().mapToInt(d -> Objects.requireNonNull(d.getText()).length()).sum();
+        double globalScore01 = response.getGlobalVectorSimilarity() / 100.0;
+        List<AiComparisonResultDTO> aiResults = mapSyncDetailsToAiResults(response);
+        String uploadNameA = uploadOriginalFileName(resourceA);
+        String uploadNameB = uploadOriginalFileName(resourceB);
+        String createBy = StringUtils.hasText(ownerLoginId) ? ownerLoginId.trim() : null;
+        saveToDatabase(idA, idB, startTimeMs, totalWords, globalScore01, aiResults, uploadNameA, uploadNameB,
+                createBy);
+    }
+
+    private static List<AiComparisonResultDTO> mapSyncDetailsToAiResults(DocCompareResponseVO response) {
+        if (response == null || response.getDetails() == null || response.getDetails().isEmpty()) {
+            return List.of();
+        }
+        List<AiComparisonResultDTO> out = new ArrayList<>(response.getDetails().size());
+        for (DocCompareResponseVO.SegmentAnalysis d : response.getDetails()) {
+            AiComparisonResultDTO dto = new AiComparisonResultDTO();
+            dto.setIndex(d.getId());
+            dto.setSimilarityScore(d.getAiScore());
+            dto.setAnalysis(d.getAnalysis());
+            dto.setConclusion(d.getConclusion());
+            out.add(dto);
+        }
+        return out;
+    }
+
+    /**
      * 【流式处理接口-带ID】核心入口
      * 使用已识别/匹配的文档ID进行比对与落库
      */
-    public Flux<StreamEventDTO> compareStream(String idA, Resource resourceA, String idB, Resource resourceB) {
+    public Flux<StreamEventDTO> compareStream(String idA, Resource resourceA, String idB, Resource resourceB,
+            String ownerLoginId) {
+        final String createBy = StringUtils.hasText(ownerLoginId) ? ownerLoginId.trim() : null;
         return Flux.<StreamEventDTO>create(sink -> {
             String traceId = UUID.randomUUID().toString();
             CompletableFuture.runAsync(() -> {
                 long startTime = System.currentTimeMillis();
                 try {
-                    log.info("流式比对开始 traceId={}, idA={}, idB={}", traceId, idA, idB);
+                    log.info("流式比对开始 traceId={}, idA={}, idB={}, createBy={}", traceId, idA, idB, createBy);
                     sink.next(StreamEventDTO.of(traceId, "INFO", "正在解析文档内容..."));
 
                     List<Document> chunksA = DocumentLoaderUtils.loadAndSplit(resourceA);
@@ -158,7 +196,7 @@ public class DocCompareService {
                     String uploadNameA = uploadOriginalFileName(resourceA);
                     String uploadNameB = uploadOriginalFileName(resourceB);
                     saveToDatabase(idA, idB, startTime, totalWords, globalScore, resultCollector, uploadNameA,
-                            uploadNameB);
+                            uploadNameB, createBy);
                     sink.next(StreamEventDTO.of(traceId, "INFO", "✓ 对比结果已保存到数据库"));
 
                     sink.next(StreamEventDTO.of(traceId, "DONE", "对比流程结束"));
@@ -207,10 +245,14 @@ public class DocCompareService {
      * [新增] 组装数据并调用 LogService 落库
      */
     private void saveToDatabase(String idA, String idB, long startTime, int totalWords, double vectorScore,
-            List<AiComparisonResultDTO> aiResults, String uploadFileNameA, String uploadFileNameB) {
+            List<AiComparisonResultDTO> aiResults, String uploadFileNameA, String uploadFileNameB,
+            String createBy) {
         DocCompareSaveDTO saveDTO = new DocCompareSaveDTO();
         saveDTO.setBaseDocId(idA);
         saveDTO.setCompareDocId(idB);
+        if (StringUtils.hasText(createBy)) {
+            saveDTO.setCreateBy(createBy.trim());
+        }
         saveDTO.setBaseFileName(uploadFileNameA);
         saveDTO.setCompareFileName(uploadFileNameB);
         saveDTO.setProcessTimeMs((int) (System.currentTimeMillis() - startTime));

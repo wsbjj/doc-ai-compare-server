@@ -47,4 +47,5 @@ Thumbs.db
 ### Environment / Secrets ###
 .env
 .env.*
+!.env.example
 

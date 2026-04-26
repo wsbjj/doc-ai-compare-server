@@ -44,4 +44,7 @@ public class DocCompareSaveDTO {
 
     @Schema(description = "对比文档原始文件名（快照）")
     private String compareFileName;
+
+    @Schema(description = "操作人学号/工号（与 Sa-Token loginId 一致；流式异步线程须由 Web 层传入）")
+    private String createBy;
 }

@@ -1,5 +1,6 @@
 package fun.bujj.docaicompareserver.service.biz;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.github.yulichang.wrapper.MPJLambdaWrapper; // 必须有这个 import
 import fun.bujj.docaicompareserver.mapper.DocCompareLogMapper;
@@ -10,6 +11,7 @@ import fun.bujj.docaicompareserver.model.entity.DocFileRecord;
 import fun.bujj.docaicompareserver.model.vo.DocCompareLogVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -30,19 +32,40 @@ public class DocCompareLogService extends ServiceImpl<DocCompareLogMapper, DocCo
     private final DocFileRecordMapper docFileRecordMapper;
 
     /**
-     * 获取仪表盘统计数据 (保持原有逻辑)
+     * 获取仪表盘统计数据；对比类指标仅统计 {@code createBy} 对应用户（学号/工号）。
      */
-    public Map<String, Object> getDashboardData() {
+    public Map<String, Object> getDashboardData(String createBy) {
         Map<String, Object> result = new HashMap<>();
 
+        if (!StringUtils.hasText(createBy)) {
+            result.put("today_count", 0L);
+            result.put("avg_sim", BigDecimal.ZERO);
+            result.put("high_risk_count", 0L);
+            result.put("yesterday_count", 0L);
+            result.put("yesterday_avg_sim", BigDecimal.ZERO);
+            result.put("avg_time", 0.0);
+            result.put("total_saved_hours", BigDecimal.ZERO);
+            result.put("count_change_percent", "0.0");
+            result.put("avg_sim_percent", BigDecimal.ZERO.setScale(1, RoundingMode.HALF_UP));
+            result.put("sim_change_percent", "0.0");
+            result.put("avg_time_sec", "0.0");
+            Long totalDocs = docFileRecordMapper.selectCount(null);
+            Long weeklyNew = docFileRecordMapper.selectWeeklyNewCount();
+            result.put("total_docs", totalDocs);
+            result.put("weekly_new_docs", weeklyNew);
+            return result;
+        }
+
+        String owner = createBy.trim();
+
         // 1. 今日统计
-        Map<String, Object> todayStats = baseMapper.selectTodayStats();
+        Map<String, Object> todayStats = baseMapper.selectTodayStats(owner);
         if (todayStats != null) {
             result.putAll(todayStats);
         }
 
         // 2. 昨日统计（计算环比）
-        Map<String, Object> yesterdayStats = baseMapper.selectYesterdayStats();
+        Map<String, Object> yesterdayStats = baseMapper.selectYesterdayStats(owner);
         if (todayStats != null && yesterdayStats != null) {
             // 今日对比次数环比
             long todayCount = ((Number) todayStats.getOrDefault("today_count", 0)).longValue();
@@ -70,7 +93,7 @@ public class DocCompareLogService extends ServiceImpl<DocCompareLogMapper, DocCo
         }
 
         // 3. 效能统计
-        Map<String, Object> efficiencyStats = baseMapper.selectEfficiencyStats();
+        Map<String, Object> efficiencyStats = baseMapper.selectEfficiencyStats(owner);
         if (efficiencyStats != null) {
             result.putAll(efficiencyStats);
 
@@ -97,13 +120,36 @@ public class DocCompareLogService extends ServiceImpl<DocCompareLogMapper, DocCo
      * 文件名优先使用表中快照 {@code base_file_name}/{@code compare_file_name}（流式比对落库时已写入）。
      * 历史数据若快照为空，再按 docId 关联 {@link DocFileRecord} 补全；仍无则给可读占位文案。
      */
-    public List<DocCompareLogVO> getRecentActivity(int limit) {
+    public List<DocCompareLogVO> getRecentActivity(int limit, String createBy) {
+        if (!StringUtils.hasText(createBy)) {
+            return List.of();
+        }
         List<DocCompareLogVO> list = baseMapper.selectJoinList(DocCompareLogVO.class, new MPJLambdaWrapper<DocCompareLog>()
                 .selectAll(DocCompareLog.class)
+                .eq(DocCompareLog::getCreateBy, createBy.trim())
                 .orderByDesc(DocCompareLog::getCreateTime)
                 .last("LIMIT " + limit));
         fillMissingDisplayFileNames(list);
         return list;
+    }
+
+    /**
+     * 按主键查询单条对比记录，且必须属于当前用户（{@code createBy} 与登录学号/工号一致）。
+     */
+    public DocCompareLogVO getCompareLogDetailForOwner(Long id, String createBy) {
+        if (id == null || !StringUtils.hasText(createBy)) {
+            return null;
+        }
+        DocCompareLog row = getOne(new LambdaQueryWrapper<DocCompareLog>()
+                .eq(DocCompareLog::getId, id)
+                .eq(DocCompareLog::getCreateBy, createBy.trim()));
+        if (row == null) {
+            return null;
+        }
+        DocCompareLogVO vo = new DocCompareLogVO();
+        BeanUtils.copyProperties(row, vo);
+        fillMissingDisplayFileNames(List.of(vo));
+        return vo;
     }
 
     private void fillMissingDisplayFileNames(List<DocCompareLogVO> list) {
@@ -151,8 +197,10 @@ public class DocCompareLogService extends ServiceImpl<DocCompareLogMapper, DocCo
         entity.setProcessTimeMs(dto.getProcessTimeMs());
         entity.setTokenUsage(dto.getTokenUsage());
 
-        // 1.1 补充基础审计字段（防止为空）
-        if (entity.getCreateBy() == null) {
+        // 1.1 操作人：优先 DTO（流式比对在异步线程中由 Web 层传入学号/工号）
+        if (StringUtils.hasText(dto.getCreateBy())) {
+            entity.setCreateBy(dto.getCreateBy().trim());
+        } else {
             entity.setCreateBy("system");
         }
         if (entity.getCreateTime() == null) {

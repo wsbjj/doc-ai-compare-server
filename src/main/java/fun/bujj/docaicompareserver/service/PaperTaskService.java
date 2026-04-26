@@ -44,13 +44,16 @@ public class PaperTaskService {
 
     private static final String MASTER_SYSTEM = "你是论文质检汇总专家。根据「查重」「逻辑」「规范」三个子 Agent 的原始输出，"
             + "汇总为一份统一报告。要求：1) 去除重复或矛盾的建议；2) 按严重程度（HIGH、MEDIUM、LOW）排序改进建议；"
-            + "3) 优先告诉用户“哪里有问题、如何修改”，而不是只给一个分数；"
+            + "3) 优先告诉用户“哪里有问题、如何修改”，而不是只给一个分数；每条建议要写清楚问题与对策，必要时用 detail 补充依据、范例或注意点；"
             + "4) 输出标准 JSON，且仅输出 JSON，不要 Markdown 代码块或其它说明。"
             + "JSON 结构必须至少包含："
             + "plagiarismLevel(字符串), plagiarismScore(数字), logicScore(数字), complianceScore(数字), overallScore(数字), "
-            + "suggestions(数组，每项含 severity=\"HIGH\"|\"MEDIUM\"|\"LOW\", dimension=\"PLAGIARISM\"|\"LOGIC\"|\"COMPLIANCE\", description=字符串)。"
+            + "suggestions(数组，每项含 severity=\"HIGH\"|\"MEDIUM\"|\"LOW\", dimension=\"PLAGIARISM\"|\"LOGIC\"|\"COMPLIANCE\", "
+            + "problem=具体问题描述(必填，只写现象与依据，不要把「需/应/请」引导的改法只写在本字段), "
+            + "suggestion=可执行的修改建议(必填，非空字符串，写清怎么改), detail=可选的补充展开说明)。"
             + "如果可能，请额外输出 sectionIssues(数组)，用于标记具体章节/段落的问题，每项含："
-            + "section(字符串，可选), paragraphIndex(数字，可选), dimension(字符串), severity(字符串), problem(字符串), suggestion(字符串)。";
+            + "section(字符串，可选), paragraphIndex(数字，可选), dimension(字符串), severity(字符串), "
+            + "problem(只写现象), suggestion(可执行改法，必填非空)。";
 
     /**
      * 创建任务：上传到 MinIO，落库 PENDING，返回任务 ID

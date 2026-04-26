@@ -1,6 +1,7 @@
 package fun.bujj.docaicompareserver.service;
 
 import io.minio.*;
+import io.minio.errors.ErrorResponseException;
 import io.minio.http.Method;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -10,11 +11,9 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.concurrent.TimeUnit;
 
-import cn.hutool.core.io.FileUtil;
+import cn.hutool.crypto.digest.DigestUtil;
 
 /**
  * MinIO 通用服务：论文文件上传、下载流、预签名 URL。
@@ -32,6 +31,9 @@ public class MinioService {
 
     private static final String PAPER_PREFIX = "paper/";
 
+    /** 按内容去重：同字节只存一份，路径为 paper/by-sha256/{sha256} */
+    private static final String PAPER_HASH_PREFIX = PAPER_PREFIX + "by-sha256/";
+
     /**
      * 上传论文文件到 MinIO，返回存储路径（object name）
      */
@@ -48,10 +50,14 @@ public class MinioService {
     public String uploadPaperBytes(byte[] bytes, String fileName, String contentType) throws Exception {
         ensureBucket();
 
-        String suffix = FileUtil.getSuffix(fileName);
-        if (suffix == null) suffix = "bin";
-        String datePath = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy/MM/dd"));
-        String objectName = PAPER_PREFIX + datePath + "/" + java.util.UUID.randomUUID() + "." + suffix;
+        String shaHex = DigestUtil.sha256Hex(bytes);
+        // 仅用哈希作对象名，避免相同字节因扩展名不同重复占空间
+        String objectName = PAPER_HASH_PREFIX + shaHex;
+
+        if (paperObjectExists(objectName)) {
+            log.info("MinIO 论文文件已存在（内容 SHA-256 相同），跳过上传: {} ({})", objectName, fileName);
+            return objectName;
+        }
 
         try (InputStream inputStream = new ByteArrayInputStream(bytes)) {
             minioClient.putObject(
@@ -64,6 +70,23 @@ public class MinioService {
         }
         log.info("MinIO 论文文件上传成功: {}", objectName);
         return objectName;
+    }
+
+    private boolean paperObjectExists(String objectName) throws Exception {
+        try {
+            minioClient.statObject(
+                    StatObjectArgs.builder()
+                            .bucket(bucketName)
+                            .object(objectName)
+                            .build());
+            return true;
+        } catch (ErrorResponseException e) {
+            String code = e.errorResponse() != null ? e.errorResponse().code() : "";
+            if ("NoSuchKey".equals(code) || "NotFound".equals(code)) {
+                return false;
+            }
+            throw e;
+        }
     }
 
     /**
