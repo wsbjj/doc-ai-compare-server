@@ -49,6 +49,7 @@ public class AgencyAgentService {
     private static final int MAX_ATTACHMENT_CHARS_PER_FILE = 8_000;
     private static final int MAX_ATTACHMENT_CHARS_TOTAL = 20_000;
     private static final int MAX_HISTORY_CHARS = 6_000;
+    private static final String ATTACHMENT_TRUNCATED_MARKER = "\n\n[附件内容过长，已截取部分文本]";
 
     private final ObjectMapper objectMapper;
     private final ChatClient.Builder chatClientBuilder;
@@ -171,7 +172,7 @@ public class AgencyAgentService {
             }
 
             try {
-                String text = extractText(file);
+                String text = normalizeAttachmentText(extractText(file));
                 if (!StringUtils.hasText(text)) {
                     attachments.add(AgencyAgentAttachmentVO.builder()
                             .fileName(fileName)
@@ -182,29 +183,26 @@ public class AgencyAgentService {
                     continue;
                 }
 
-                String clipped = clip(text.trim(), MAX_ATTACHMENT_CHARS_PER_FILE);
                 int remaining = MAX_ATTACHMENT_CHARS_TOTAL - totalChars;
                 if (remaining <= 0) {
                     attachments.add(AgencyAgentAttachmentVO.builder()
                             .fileName(fileName)
                             .status("SKIPPED")
                             .charCount(text.length())
-                            .message("附件上下文已达到本次运行上限")
+                            .message("本轮附件内容已达上限，未继续加入分析")
                             .build());
                     continue;
                 }
 
-                if (clipped.length() > remaining) {
-                    clipped = clipped.substring(0, remaining) + "\n\n[附件内容过长，已截断]";
-                }
+                AttachmentTextClip clip = clipAttachmentText(text, remaining);
 
-                context.append("### ").append(fileName).append("\n").append(clipped).append("\n\n");
-                totalChars += clipped.length();
+                context.append("### ").append(fileName).append("\n").append(clip.content()).append("\n\n");
+                totalChars += clip.content().length();
                 attachments.add(AgencyAgentAttachmentVO.builder()
                         .fileName(fileName)
                         .status("OK")
                         .charCount(text.length())
-                        .message(text.length() > clipped.length() ? "已截断后进入模型上下文" : "已进入模型上下文")
+                        .message(clip.truncated() ? "内容较长，已截取部分文本用于本次分析" : "已用于本次分析")
                         .build());
             } catch (Exception e) {
                 log.warn("附件解析失败: {}", fileName, e);
@@ -346,6 +344,36 @@ public class AgencyAgentService {
             return value == null ? "" : value;
         }
         return value.substring(0, maxChars) + "\n\n[内容过长，已截断]";
+    }
+
+    static String normalizeAttachmentText(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value
+                .replace("\r\n", "\n")
+                .replace('\r', '\n')
+                .replace('\u00A0', ' ')
+                .replaceAll("[\\u200B-\\u200D\\uFEFF]", "")
+                .replaceAll("[ \\t\\x0B\\f]*\\n[ \\t\\x0B\\f]*", "\n")
+                .replaceAll("\\n{3,}", "\n\n")
+                .trim();
+    }
+
+    static AttachmentTextClip clipAttachmentText(String value, int remainingChars) {
+        String text = value == null ? "" : value;
+        int maxChars = Math.max(0, Math.min(MAX_ATTACHMENT_CHARS_PER_FILE, remainingChars));
+        if (text.length() <= maxChars) {
+            return new AttachmentTextClip(text, false);
+        }
+        int textLimit = Math.max(0, maxChars - ATTACHMENT_TRUNCATED_MARKER.length());
+        String clipped = textLimit > 0
+                ? text.substring(0, textLimit).stripTrailing() + ATTACHMENT_TRUNCATED_MARKER
+                : text.substring(0, maxChars).stripTrailing();
+        return new AttachmentTextClip(clipped, true);
+    }
+
+    record AttachmentTextClip(String content, boolean truncated) {
     }
 
     private static boolean isImageFile(String fileName, String contentType) {
