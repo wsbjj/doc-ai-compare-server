@@ -102,4 +102,37 @@ public class AgencyAgentController {
                             .build()));
         }
     }
+
+    @PostMapping(value = "/auto-chat/stream",
+            consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
+            produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public ResponseEntity<Flux<AgencyAgentChatStreamEventVO>> autoChatStream(
+            @RequestParam(value = "message", required = false) String message,
+            @RequestParam(value = "historyJson", required = false) String historyJson,
+            @RequestParam(value = "lastAgentId", required = false) String lastAgentId,
+            @RequestParam(value = "files", required = false) List<MultipartFile> files) {
+        try {
+            return ResponseEntity.ok()
+                    .header("X-Accel-Buffering", "no")
+                    .header("Cache-Control", "no-cache")
+                    .header("Connection", "keep-alive")
+                    .contentType(MediaType.TEXT_EVENT_STREAM)
+                    .body(agencyAgentService.autoChatStream(message, historyJson, lastAgentId, files));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest()
+                    .contentType(MediaType.TEXT_EVENT_STREAM)
+                    .body(Flux.just(AgencyAgentChatStreamEventVO.builder()
+                            .type("ERROR")
+                            .message(e.getMessage())
+                            .build()));
+        } catch (Exception e) {
+            log.error("Agent 工作台自动路由流式初始化失败", e);
+            return ResponseEntity.internalServerError()
+                    .contentType(MediaType.TEXT_EVENT_STREAM)
+                    .body(Flux.just(AgencyAgentChatStreamEventVO.builder()
+                            .type("ERROR")
+                            .message("Agent 自动路由失败: " + e.getMessage())
+                            .build()));
+        }
+    }
 }

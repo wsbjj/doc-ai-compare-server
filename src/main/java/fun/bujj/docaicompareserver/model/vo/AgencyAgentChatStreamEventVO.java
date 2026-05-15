@@ -14,7 +14,15 @@ public class AgencyAgentChatStreamEventVO {
     private String type;
     private String agentId;
     private String agentName;
+    private String departmentName;
+    private String emoji;
     private String content;
     private List<AgencyAgentAttachmentVO> attachments;
     private String message;
+    private String routeStatus;
+    private Double confidence;
+    private String reason;
+    private String clarificationQuestion;
+    private Boolean requiresConfirmation;
+    private List<AgencyAgentRouteCandidateVO> candidates;
 }
