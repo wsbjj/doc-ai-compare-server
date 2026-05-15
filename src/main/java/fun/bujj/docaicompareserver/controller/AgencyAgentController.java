@@ -2,6 +2,7 @@ package fun.bujj.docaicompareserver.controller;
 
 import fun.bujj.docaicompareserver.common.Result;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentChatResponseVO;
+import fun.bujj.docaicompareserver.model.vo.AgencyAgentChatStreamEventVO;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentDepartmentVO;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentDetailVO;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentSummaryVO;
@@ -9,6 +10,7 @@ import fun.bujj.docaicompareserver.service.AgencyAgentService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -16,6 +18,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+import reactor.core.publisher.Flux;
 
 import java.util.List;
 
@@ -64,6 +67,39 @@ public class AgencyAgentController {
         } catch (Exception e) {
             log.error("Agent 工作台运行失败, id={}", id, e);
             return Result.error("Agent 运行失败: " + e.getMessage());
+        }
+    }
+
+    @PostMapping(value = "/agents/{id}/chat/stream",
+            consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
+            produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public ResponseEntity<Flux<AgencyAgentChatStreamEventVO>> chatStream(
+            @PathVariable String id,
+            @RequestParam(value = "message", required = false) String message,
+            @RequestParam(value = "historyJson", required = false) String historyJson,
+            @RequestParam(value = "files", required = false) List<MultipartFile> files) {
+        try {
+            return ResponseEntity.ok()
+                    .header("X-Accel-Buffering", "no")
+                    .header("Cache-Control", "no-cache")
+                    .header("Connection", "keep-alive")
+                    .contentType(MediaType.TEXT_EVENT_STREAM)
+                    .body(agencyAgentService.chatStream(id, message, historyJson, files));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest()
+                    .contentType(MediaType.TEXT_EVENT_STREAM)
+                    .body(Flux.just(AgencyAgentChatStreamEventVO.builder()
+                            .type("ERROR")
+                            .message(e.getMessage())
+                            .build()));
+        } catch (Exception e) {
+            log.error("Agent 工作台流式初始化失败, id={}", id, e);
+            return ResponseEntity.internalServerError()
+                    .contentType(MediaType.TEXT_EVENT_STREAM)
+                    .body(Flux.just(AgencyAgentChatStreamEventVO.builder()
+                            .type("ERROR")
+                            .message("Agent 运行失败: " + e.getMessage())
+                            .build()));
         }
     }
 }

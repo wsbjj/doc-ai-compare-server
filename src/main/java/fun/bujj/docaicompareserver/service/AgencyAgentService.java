@@ -5,6 +5,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentAttachmentVO;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentChatResponseVO;
+import fun.bujj.docaicompareserver.model.vo.AgencyAgentChatStreamEventVO;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentDepartmentVO;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentDetailVO;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentSummaryVO;
@@ -21,6 +22,7 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import org.springframework.web.multipart.MultipartFile;
+import reactor.core.publisher.Flux;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -123,6 +125,49 @@ public class AgencyAgentService {
                 .agentName(agent.getName())
                 .content(content)
                 .attachments(attachmentContext.attachments())
+                .build();
+    }
+
+    public Flux<AgencyAgentChatStreamEventVO> chatStream(String agentId, String message, String historyJson,
+            List<MultipartFile> files) {
+        AgentEntry agent = requireAgent(agentId);
+        String userMessage = Optional.ofNullable(message).orElse("").trim();
+        AttachmentContext attachmentContext = extractAttachmentContext(files);
+
+        if (!StringUtils.hasText(userMessage) && !StringUtils.hasText(attachmentContext.text())) {
+            throw new IllegalArgumentException("请输入问题或上传可解析的文档附件");
+        }
+
+        String systemPrompt = buildSystemPrompt(readMarkdown(agent));
+        String userPrompt = buildUserPrompt(userMessage, historyJson, attachmentContext.text());
+        Flux<AgencyAgentChatStreamEventVO> modelStream = chatClientBuilder.defaultSystem(systemPrompt)
+                .build()
+                .prompt()
+                .user(userPrompt)
+                .stream()
+                .content()
+                .map(delta -> buildStreamEvent(agent, "DELTA", delta, null, null))
+                .concatWithValues(buildStreamEvent(agent, "DONE", null, null, "完成"))
+                .onErrorResume(e -> {
+                    log.error("Agent 工作台流式运行失败, id={}", agent.getId(), e);
+                    String errorMessage = StringUtils.hasText(e.getMessage()) ? e.getMessage() : "模型流式调用失败";
+                    return Flux.just(buildStreamEvent(agent, "ERROR", null, null, "Agent 运行失败: " + errorMessage));
+                });
+
+        return Flux.concat(
+                Flux.just(buildStreamEvent(agent, "META", null, attachmentContext.attachments(), null)),
+                modelStream);
+    }
+
+    private AgencyAgentChatStreamEventVO buildStreamEvent(AgentEntry agent, String type, String content,
+            List<AgencyAgentAttachmentVO> attachments, String message) {
+        return AgencyAgentChatStreamEventVO.builder()
+                .type(type)
+                .agentId(agent.getId())
+                .agentName(agent.getName())
+                .content(content)
+                .attachments(attachments)
+                .message(message)
                 .build();
     }
 
