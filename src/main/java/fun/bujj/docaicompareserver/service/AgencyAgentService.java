@@ -368,7 +368,12 @@ public class AgencyAgentService {
     }
 
     public Flux<AgencyAgentChatStreamEventVO> autoChatStream(String message, String historyJson, String lastAgentId,
-            List<MultipartFile> files, String createBy, String sessionId) {
+            List<MultipartFile> files) {
+        return autoChatStream(message, historyJson, lastAgentId, null, files, null, null);
+    }
+
+    public Flux<AgencyAgentChatStreamEventVO> autoChatStream(String message, String historyJson, String lastAgentId,
+            String mentionedAgentId, List<MultipartFile> files, String createBy, String sessionId) {
         String userMessage = Optional.ofNullable(message).orElse("").trim();
         AttachmentContext attachmentContext = extractAttachmentContext(files);
 
@@ -376,11 +381,37 @@ public class AgencyAgentService {
             throw new IllegalArgumentException("请输入问题或上传可解析的文档附件");
         }
 
-        AgencyAgentChatHistoryService.TurnContext turnContext = chatHistoryService.startAutoTurn(
-                createBy,
-                sessionId,
-                userMessage,
-                attachmentContext.attachments());
+        AgencyAgentChatHistoryService.TurnContext turnContext = chatHistoryService == null
+                ? null
+                : chatHistoryService.startAutoTurn(
+                        createBy,
+                        sessionId,
+                        userMessage,
+                        attachmentContext.attachments());
+
+        String normalizedMentionedAgentId = trimToNull(mentionedAgentId);
+        if (normalizedMentionedAgentId != null) {
+            try {
+                AgentEntry agent = requireAgent(normalizedMentionedAgentId);
+                recordAutoRouteAgentSafely(turnContext, agent);
+                AgentRouteDecision decision = buildMentionedRouteDecision(agent);
+                return Flux.concat(
+                        Flux.just(withSessionId(buildRouteMatchedEvent(agent, decision),
+                                turnContext == null ? null : turnContext.getSessionId())),
+                        Flux.defer(() -> runAgentStream(agent, userMessage, historyJson, attachmentContext, turnContext)));
+            } catch (Exception e) {
+                log.warn("Agent @ 指定路由失败, mentionedAgentId={}, reason={}", mentionedAgentId, e.getMessage());
+                String messageText = StringUtils.hasText(e.getMessage()) ? e.getMessage() : "@ 指定 Agent 失败";
+                String failureMessage = "@ 指定 Agent 失败: " + messageText;
+                completeTurnSafely(turnContext, "", AgencyAgentChatHistoryService.STATUS_FAILED, failureMessage);
+                return Flux.just(AgencyAgentChatStreamEventVO.builder()
+                        .sessionId(turnContext == null ? null : turnContext.getSessionId())
+                        .type("ERROR")
+                        .routeStatus("FAILED")
+                        .message(failureMessage)
+                        .build());
+            }
+        }
 
         if (isWorkbenchHelpQuestion(userMessage, attachmentContext.text())) {
             return completeSingleAutoRouteEvent(turnContext, buildWorkbenchHelpEvent());
@@ -404,8 +435,9 @@ public class AgencyAgentService {
             AgentEntry agent = requireAgent(decision.getAgentId());
             recordAutoRouteAgentSafely(turnContext, agent);
             return Flux.concat(
-                    Flux.just(withSessionId(buildRouteMatchedEvent(agent, decision), turnContext.getSessionId())),
-                    runAgentStream(agent, userMessage, historyJson, attachmentContext, turnContext));
+                    Flux.just(withSessionId(buildRouteMatchedEvent(agent, decision),
+                            turnContext == null ? null : turnContext.getSessionId())),
+                    Flux.defer(() -> runAgentStream(agent, userMessage, historyJson, attachmentContext, turnContext)));
         } catch (Exception e) {
             log.error("Agent 自动路由失败", e);
             String messageText = StringUtils.hasText(e.getMessage()) ? e.getMessage() : "自动路由失败";
@@ -477,7 +509,8 @@ public class AgencyAgentService {
     private Flux<AgencyAgentChatStreamEventVO> completeSingleAutoRouteEvent(
             AgencyAgentChatHistoryService.TurnContext turnContext,
             AgencyAgentChatStreamEventVO event) {
-        AgencyAgentChatStreamEventVO eventWithSession = withSessionId(event, turnContext.getSessionId());
+        AgencyAgentChatStreamEventVO eventWithSession = withSessionId(event,
+                turnContext == null ? null : turnContext.getSessionId());
         completeTurnSafely(turnContext, eventWithSession.getContent(),
                 AgencyAgentChatHistoryService.STATUS_DONE, null);
         return Flux.just(eventWithSession);
@@ -489,6 +522,9 @@ public class AgencyAgentService {
     }
 
     private void recordAutoRouteAgentSafely(AgencyAgentChatHistoryService.TurnContext turnContext, AgentEntry agent) {
+        if (chatHistoryService == null) {
+            return;
+        }
         try {
             chatHistoryService.recordAutoRouteAgent(turnContext, agent.getId(), agent.getName(), agent.getDepartmentName());
         } catch (Exception e) {
@@ -498,6 +534,9 @@ public class AgencyAgentService {
 
     private void completeTurnSafely(AgencyAgentChatHistoryService.TurnContext turnContext,
             String assistantMessage, String status, String errorMessage) {
+        if (chatHistoryService == null) {
+            return;
+        }
         try {
             chatHistoryService.completeTurn(turnContext, assistantMessage, status, errorMessage);
         } catch (Exception e) {
@@ -975,6 +1014,16 @@ public class AgencyAgentService {
                 .requiresConfirmation(false)
                 .candidates(List.of())
                 .build();
+    }
+
+    private AgentRouteDecision buildMentionedRouteDecision(AgentEntry agent) {
+        AgentRouteDecision decision = new AgentRouteDecision();
+        decision.setStatus(ROUTE_STATUS_MATCHED);
+        decision.setAgentId(agent.getId());
+        decision.setConfidence(1.0);
+        decision.setReason("用户通过 @ 指定 Agent");
+        decision.setCandidates(List.of());
+        return decision;
     }
 
     private AgencyAgentChatStreamEventVO buildRouteMatchedEvent(AgentEntry agent, AgentRouteDecision decision) {

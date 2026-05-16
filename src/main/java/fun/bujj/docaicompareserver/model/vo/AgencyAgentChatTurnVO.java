@@ -17,6 +17,9 @@ public class AgencyAgentChatTurnVO {
     private String manualAgentId;
     private String manualAgentName;
     private String manualDepartmentName;
+    private String autoRouteAgentId;
+    private String autoRouteAgentName;
+    private String autoRouteDepartmentName;
     private String userMessage;
     private String assistantMessage;
     private List<AgencyAgentAttachmentVO> attachments;

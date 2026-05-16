@@ -113,6 +113,44 @@ class AgencyAgentServiceRoutingTest {
     }
 
     @Test
+    void returnsMatchedRouteForMentionedAgentWithoutCallingRouter() throws Exception {
+        AgencyAgentService service = new AgencyAgentService(new ObjectMapper(), null);
+        service.loadIndex();
+
+        List<AgencyAgentChatStreamEventVO> events =
+                service.autoChatStream("Vue login page", null, null,
+                                "engineering-frontend-developer", null, null, null)
+                        .take(1)
+                        .collectList()
+                        .block();
+
+        assertEquals(1, events.size());
+        AgencyAgentChatStreamEventVO event = events.get(0);
+        assertEquals("ROUTE", event.getType());
+        assertEquals("MATCHED", event.getRouteStatus());
+        assertEquals("engineering-frontend-developer", event.getAgentId());
+        assertTrue(event.getReason().contains("@"));
+    }
+
+    @Test
+    void returnsErrorForUnknownMentionedAgent() throws Exception {
+        AgencyAgentService service = new AgencyAgentService(new ObjectMapper(), null);
+        service.loadIndex();
+
+        List<AgencyAgentChatStreamEventVO> events =
+                service.autoChatStream("Vue login page", null, null,
+                                "missing-agent", null, null, null)
+                        .collectList()
+                        .block();
+
+        assertEquals(1, events.size());
+        AgencyAgentChatStreamEventVO event = events.get(0);
+        assertEquals("ERROR", event.getType());
+        assertEquals("FAILED", event.getRouteStatus());
+        assertTrue(event.getMessage().contains("@"));
+    }
+
+    @Test
     void parsesRouteDecisionFromMarkdownCodeBlock() {
         String raw = """
                 ```json

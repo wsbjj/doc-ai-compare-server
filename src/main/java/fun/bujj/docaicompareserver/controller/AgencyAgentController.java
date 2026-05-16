@@ -151,6 +151,7 @@ public class AgencyAgentController {
             @RequestParam(value = "message", required = false) String message,
             @RequestParam(value = "historyJson", required = false) String historyJson,
             @RequestParam(value = "lastAgentId", required = false) String lastAgentId,
+            @RequestParam(value = "mentionedAgentId", required = false) String mentionedAgentId,
             @RequestParam(value = "files", required = false) List<MultipartFile> files,
             @RequestParam(value = "sessionId", required = false) String sessionId) {
         String loginId = currentLoginId();
@@ -163,7 +164,8 @@ public class AgencyAgentController {
                     .header("Cache-Control", "no-cache")
                     .header("Connection", "keep-alive")
                     .contentType(MediaType.TEXT_EVENT_STREAM)
-                    .body(agencyAgentService.autoChatStream(message, historyJson, lastAgentId, files, loginId, sessionId));
+                    .body(agencyAgentService.autoChatStream(message, historyJson, lastAgentId, mentionedAgentId,
+                            files, loginId, sessionId));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest()
                     .contentType(MediaType.TEXT_EVENT_STREAM)
