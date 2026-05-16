@@ -193,6 +193,8 @@ public class HiAgentPaperController {
                 .taskId(task.getId())
                 .fileName(task.getFileName())
                 .status(task.getStatus())
+                .createBy(task.getCreateBy())
+                .reportPdfObject(task.getReportPdfObject())
                 .stage(task.getStage())
                 .progress(task.getProgress())
                 .agentStatus(parseAgentStatus(task.getAgentStatusJson()))

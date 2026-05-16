@@ -16,6 +16,10 @@ public class PaperTaskVO {
     private String taskId;
     private String fileName;
     private PaperTaskStatus status;
+    /** 创建人登录标识（学号/工号） */
+    private String createBy;
+    /** 质检报告 PDF 在 MinIO 中的 object key */
+    private String reportPdfObject;
 
     /** 多 Agent 流程阶段：UPLOADED / OCR / PLAGIARISM / LOGIC / COMPLIANCE / REVIEW / COMPLETED / FAILED */
     private String stage;

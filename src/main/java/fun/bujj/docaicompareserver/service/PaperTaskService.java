@@ -1,5 +1,6 @@
 package fun.bujj.docaicompareserver.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.core.json.JsonReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -10,18 +11,21 @@ import fun.bujj.docaicompareserver.model.dto.PaperQualityReport;
 import fun.bujj.docaicompareserver.model.entity.PaperTask;
 import fun.bujj.docaicompareserver.model.entity.PaperTaskStatus;
 import fun.bujj.docaicompareserver.service.ai.agent.CheckAgentService;
+import fun.bujj.docaicompareserver.service.biz.PaperReportPdfService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.time.LocalDateTime;
-import java.util.UUID;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * 论文质检任务服务：创建任务、执行多 Agent 质检、主控汇总、持久化 result_json 与状态。
@@ -35,6 +39,7 @@ public class PaperTaskService {
     private final MinioService minioService;
     private final CheckAgentService checkAgentService;
     private final ChatClient.Builder chatClientBuilder;
+    private final PaperReportPdfService paperReportPdfService;
 
     private static final ObjectMapper JSON_MAPPER = JsonMapper.builder()
             .enable(JsonReadFeature.ALLOW_UNQUOTED_FIELD_NAMES)
@@ -60,15 +65,25 @@ public class PaperTaskService {
      */
     @Transactional(rollbackFor = Exception.class)
     public PaperTask createTask(MultipartFile file) throws Exception {
+        return createTask(file, null);
+    }
+
+    /**
+     * 创建任务：上传到 MinIO，落库 PENDING，并记录创建人用于历史隔离。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public PaperTask createTask(MultipartFile file, String createBy) throws Exception {
         String minioUrl = minioService.uploadPaperFile(file);
         String fileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "paper";
         // 初始各 Agent 状态：均为 PENDING
         String initialAgentStatusJson = buildAgentStatusJson("PENDING", "PENDING", "PENDING", "PENDING");
+        String normalizedCreateBy = StringUtils.hasText(createBy) ? createBy.trim() : null;
         PaperTask task = PaperTask.builder()
                 .id(UUID.randomUUID().toString())
                 .fileName(fileName)
                 .minioUrl(minioUrl)
                 .status(PaperTaskStatus.PENDING)
+                .createBy(normalizedCreateBy)
                 .stage("UPLOADED")
                 .progress(0)
                 .agentStatusJson(initialAgentStatusJson)
@@ -107,6 +122,11 @@ public class PaperTaskService {
             task.setStage("COMPLETED");
             task.setProgress(100);
             task.setAgentStatusJson(buildAgentStatusJson("DONE", "DONE", "DONE", "DONE"));
+            try {
+                ensureReportPdfForTask(task);
+            } catch (Exception pdfError) {
+                log.warn("质检报告 PDF 生成或上传失败，不影响任务完成: taskId={}", taskId, pdfError);
+            }
         } catch (Exception e) {
             log.error("质检失败: taskId={}", taskId, e);
             task.setStatus(PaperTaskStatus.FAILED);
@@ -177,5 +197,47 @@ public class PaperTaskService {
 
     public PaperTask getTask(String taskId) {
         return paperTaskMapper.selectById(taskId);
+    }
+
+    public PaperTask getTaskForOwner(String taskId, String createBy) {
+        if (!StringUtils.hasText(taskId) || !StringUtils.hasText(createBy)) {
+            return null;
+        }
+        return paperTaskMapper.selectOne(new LambdaQueryWrapper<PaperTask>()
+                .eq(PaperTask::getId, taskId)
+                .eq(PaperTask::getCreateBy, createBy.trim()));
+    }
+
+    public List<PaperTask> listTasksForOwner(String createBy, int limit) {
+        if (!StringUtils.hasText(createBy)) {
+            return List.of();
+        }
+        int safeLimit = Math.max(1, Math.min(limit, 100));
+        return paperTaskMapper.selectList(new LambdaQueryWrapper<PaperTask>()
+                .eq(PaperTask::getCreateBy, createBy.trim())
+                .orderByDesc(PaperTask::getCreateTime)
+                .last("LIMIT " + safeLimit));
+    }
+
+    public String ensureReportPdfForTask(PaperTask task) throws Exception {
+        return ensureReportPdfForTask(task, false);
+    }
+
+    public String ensureReportPdfForTask(PaperTask task, boolean forceRegenerate) throws Exception {
+        if (task == null) {
+            throw new IllegalArgumentException("任务不存在");
+        }
+        if (!forceRegenerate && StringUtils.hasText(task.getReportPdfObject())) {
+            return task.getReportPdfObject().trim();
+        }
+        if (task.getStatus() != PaperTaskStatus.COMPLETED || !StringUtils.hasText(task.getResultJson())) {
+            throw new IllegalStateException("质检报告尚未生成，无法导出 PDF");
+        }
+        PaperQualityReport report = JSON_MAPPER.readValue(task.getResultJson(), PaperQualityReport.class);
+        byte[] pdf = paperReportPdfService.buildPdf(task, report);
+        String objectKey = minioService.uploadPaperReportPdf(task.getId(), pdf);
+        task.setReportPdfObject(objectKey);
+        paperTaskMapper.updateById(task);
+        return objectKey;
     }
 }

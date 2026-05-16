@@ -1,6 +1,7 @@
 package fun.bujj.docaicompareserver.model.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
@@ -34,6 +35,14 @@ public class PaperTask {
 
     /** 质检结果 JSON（PaperQualityReport 序列化） */
     private String resultJson;
+
+    /** 质检报告 PDF 在 MinIO 中的 object key */
+    @TableField("report_pdf_object")
+    private String reportPdfObject;
+
+    /** 创建人登录标识（学号/工号），用于隔离个人历史记录 */
+    @TableField("create_by")
+    private String createBy;
 
     /**
      * 多 Agent 流程阶段（细粒度状态），用于前端步骤条展示：

@@ -11,6 +11,8 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import cn.hutool.crypto.digest.DigestUtil;
@@ -35,6 +37,8 @@ public class MinioService {
     private static final String PAPER_HASH_PREFIX = PAPER_PREFIX + "by-sha256/";
 
     private static final String COMPARE_REPORT_PREFIX = "compare-report/";
+
+    private static final String PAPER_REPORT_PREFIX = "paper-report/";
 
     /**
      * 上传论文文件到 MinIO，返回存储路径（object name）
@@ -98,6 +102,33 @@ public class MinioService {
         return objectName;
     }
 
+    /**
+     * 上传文档质检报告 PDF，路径为 paper-report/{taskId}.pdf
+     *
+     * @return MinIO object key
+     */
+    public String uploadPaperReportPdf(String taskId, byte[] pdf) throws Exception {
+        if (taskId == null || taskId.isBlank()) {
+            throw new IllegalArgumentException("任务 ID 不能为空");
+        }
+        if (pdf == null || pdf.length == 0) {
+            throw new IllegalArgumentException("PDF 内容为空");
+        }
+        ensureBucket();
+        String objectName = PAPER_REPORT_PREFIX + taskId.trim() + ".pdf";
+        try (InputStream inputStream = new ByteArrayInputStream(pdf)) {
+            minioClient.putObject(
+                    PutObjectArgs.builder()
+                            .bucket(bucketName)
+                            .object(objectName)
+                            .stream(inputStream, pdf.length, -1)
+                            .contentType("application/pdf")
+                            .build());
+        }
+        log.info("MinIO 文档质检报告 PDF 上传成功: {}", objectName);
+        return objectName;
+    }
+
     private boolean paperObjectExists(String objectName) throws Exception {
         try {
             minioClient.statObject(
@@ -130,12 +161,21 @@ public class MinioService {
      * 获取预签名下载 URL，默认 1 小时有效
      */
     public String getPresignedUrl(String objectName, int expiryHours) throws Exception {
+        return getPresignedUrl(objectName, expiryHours, null);
+    }
+
+    public String getPresignedUrl(String objectName, int expiryHours, String contentDisposition) throws Exception {
+        Map<String, String> extraQueryParams = new HashMap<>(1);
+        if (contentDisposition != null && !contentDisposition.isBlank()) {
+            extraQueryParams.put("response-content-disposition", contentDisposition);
+        }
         return minioClient.getPresignedObjectUrl(
                 GetPresignedObjectUrlArgs.builder()
                         .bucket(bucketName)
                         .object(objectName)
                         .method(Method.GET)
                         .expiry(expiryHours, TimeUnit.HOURS)
+                        .extraQueryParams(extraQueryParams)
                         .build());
     }
 
