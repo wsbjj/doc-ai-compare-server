@@ -11,6 +11,7 @@ import java.util.List;
 @Data
 @Builder
 public class AgencyAgentChatResponseVO {
+    private String sessionId;
     private String agentId;
     private String agentName;
     private String content;

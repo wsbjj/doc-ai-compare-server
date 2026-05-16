@@ -11,6 +11,7 @@ import java.util.List;
 @Data
 @Builder
 public class AgencyAgentChatStreamEventVO {
+    private String sessionId;
     private String type;
     private String agentId;
     private String agentName;

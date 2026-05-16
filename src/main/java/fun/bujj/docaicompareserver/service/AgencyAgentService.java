@@ -13,12 +13,12 @@ import fun.bujj.docaicompareserver.model.vo.AgencyAgentSummaryVO;
 import jakarta.annotation.PostConstruct;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.reader.tika.TikaDocumentReader;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
@@ -51,7 +51,6 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class AgencyAgentService {
 
     private static final String INDEX_RESOURCE = "agency-agents/index.json";
@@ -240,10 +239,23 @@ public class AgencyAgentService {
 
     private final ObjectMapper objectMapper;
     private final ChatClient.Builder chatClientBuilder;
+    private final AgencyAgentChatHistoryService chatHistoryService;
 
     private List<DepartmentEntry> departments = List.of();
     private List<AgentEntry> agents = List.of();
     private Map<String, AgentEntry> agentById = Map.of();
+
+    @Autowired
+    public AgencyAgentService(ObjectMapper objectMapper, ChatClient.Builder chatClientBuilder,
+            AgencyAgentChatHistoryService chatHistoryService) {
+        this.objectMapper = objectMapper;
+        this.chatClientBuilder = chatClientBuilder;
+        this.chatHistoryService = chatHistoryService;
+    }
+
+    public AgencyAgentService(ObjectMapper objectMapper, ChatClient.Builder chatClientBuilder) {
+        this(objectMapper, chatClientBuilder, null);
+    }
 
     @PostConstruct
     public void loadIndex() throws IOException {
@@ -287,7 +299,8 @@ public class AgencyAgentService {
         return toDetailVO(agent, readMarkdown(agent));
     }
 
-    public AgencyAgentChatResponseVO chat(String agentId, String message, String historyJson, List<MultipartFile> files) {
+    public AgencyAgentChatResponseVO chat(String agentId, String message, String historyJson,
+            List<MultipartFile> files, String createBy, String sessionId) {
         AgentEntry agent = requireAgent(agentId);
         String userMessage = Optional.ofNullable(message).orElse("").trim();
         AttachmentContext attachmentContext = extractAttachmentContext(files);
@@ -296,25 +309,45 @@ public class AgencyAgentService {
             throw new IllegalArgumentException("请输入问题或上传可解析的文档附件");
         }
 
-        String systemPrompt = buildSystemPrompt(readMarkdown(agent));
-        String userPrompt = buildUserPrompt(userMessage, historyJson, attachmentContext.text());
-        String content = chatClientBuilder.defaultSystem(systemPrompt)
-                .build()
-                .prompt()
-                .user(userPrompt)
-                .call()
-                .content();
+        AgencyAgentChatHistoryService.TurnContext turnContext = chatHistoryService.startManualTurn(
+                createBy,
+                sessionId,
+                userMessage,
+                attachmentContext.attachments(),
+                agent.getId(),
+                agent.getName(),
+                agent.getDepartmentName());
 
-        return AgencyAgentChatResponseVO.builder()
-                .agentId(agent.getId())
-                .agentName(agent.getName())
-                .content(content)
-                .attachments(attachmentContext.attachments())
-                .build();
+        try {
+            String systemPrompt = buildSystemPrompt(readMarkdown(agent));
+            String userPrompt = buildUserPrompt(userMessage, historyJson, attachmentContext.text());
+            String content = chatClientBuilder.defaultSystem(systemPrompt)
+                    .build()
+                    .prompt()
+                    .user(userPrompt)
+                    .call()
+                    .content();
+
+            chatHistoryService.completeTurn(turnContext, content, AgencyAgentChatHistoryService.STATUS_DONE, null);
+            return AgencyAgentChatResponseVO.builder()
+                    .sessionId(turnContext.getSessionId())
+                    .agentId(agent.getId())
+                    .agentName(agent.getName())
+                    .content(content)
+                    .attachments(attachmentContext.attachments())
+                    .build();
+        } catch (Exception e) {
+            chatHistoryService.completeTurn(turnContext, "", AgencyAgentChatHistoryService.STATUS_FAILED,
+                    errorMessageOf(e, "Agent 运行失败"));
+            if (e instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new RuntimeException(e);
+        }
     }
 
     public Flux<AgencyAgentChatStreamEventVO> chatStream(String agentId, String message, String historyJson,
-            List<MultipartFile> files) {
+            List<MultipartFile> files, String createBy, String sessionId) {
         AgentEntry agent = requireAgent(agentId);
         String userMessage = Optional.ofNullable(message).orElse("").trim();
         AttachmentContext attachmentContext = extractAttachmentContext(files);
@@ -323,11 +356,19 @@ public class AgencyAgentService {
             throw new IllegalArgumentException("请输入问题或上传可解析的文档附件");
         }
 
-        return runAgentStream(agent, userMessage, historyJson, attachmentContext);
+        AgencyAgentChatHistoryService.TurnContext turnContext = chatHistoryService.startManualTurn(
+                createBy,
+                sessionId,
+                userMessage,
+                attachmentContext.attachments(),
+                agent.getId(),
+                agent.getName(),
+                agent.getDepartmentName());
+        return runAgentStream(agent, userMessage, historyJson, attachmentContext, turnContext);
     }
 
     public Flux<AgencyAgentChatStreamEventVO> autoChatStream(String message, String historyJson, String lastAgentId,
-            List<MultipartFile> files) {
+            List<MultipartFile> files, String createBy, String sessionId) {
         String userMessage = Optional.ofNullable(message).orElse("").trim();
         AttachmentContext attachmentContext = extractAttachmentContext(files);
 
@@ -335,66 +376,93 @@ public class AgencyAgentService {
             throw new IllegalArgumentException("请输入问题或上传可解析的文档附件");
         }
 
+        AgencyAgentChatHistoryService.TurnContext turnContext = chatHistoryService.startAutoTurn(
+                createBy,
+                sessionId,
+                userMessage,
+                attachmentContext.attachments());
+
         if (isWorkbenchHelpQuestion(userMessage, attachmentContext.text())) {
-            return Flux.just(buildWorkbenchHelpEvent());
+            return completeSingleAutoRouteEvent(turnContext, buildWorkbenchHelpEvent());
         }
         if (isDirectReplyQuestion(userMessage, attachmentContext.text())) {
-            return Flux.just(buildDirectReplyEvent(userMessage));
+            return completeSingleAutoRouteEvent(turnContext, buildDirectReplyEvent(userMessage));
         }
 
         try {
             AgentRouteDecision decision = routeAgent(userMessage, historyJson, attachmentContext.text(), lastAgentId);
             if (ROUTE_STATUS_DIRECT_REPLY.equals(decision.getStatus())) {
-                return Flux.just(buildDirectReplyEvent(userMessage));
+                return completeSingleAutoRouteEvent(turnContext, buildDirectReplyEvent(userMessage));
             }
             if (ROUTE_STATUS_WORKBENCH_HELP.equals(decision.getStatus())) {
-                return Flux.just(buildWorkbenchHelpEvent());
+                return completeSingleAutoRouteEvent(turnContext, buildWorkbenchHelpEvent());
             }
             if (ROUTE_STATUS_NEEDS_CLARIFICATION.equals(decision.getStatus())) {
-                return Flux.just(buildRouteClarificationEvent(decision));
+                return completeSingleAutoRouteEvent(turnContext, buildRouteClarificationEvent(decision));
             }
 
             AgentEntry agent = requireAgent(decision.getAgentId());
+            recordAutoRouteAgentSafely(turnContext, agent);
             return Flux.concat(
-                    Flux.just(buildRouteMatchedEvent(agent, decision)),
-                    runAgentStream(agent, userMessage, historyJson, attachmentContext));
+                    Flux.just(withSessionId(buildRouteMatchedEvent(agent, decision), turnContext.getSessionId())),
+                    runAgentStream(agent, userMessage, historyJson, attachmentContext, turnContext));
         } catch (Exception e) {
             log.error("Agent 自动路由失败", e);
             String messageText = StringUtils.hasText(e.getMessage()) ? e.getMessage() : "自动路由失败";
+            String failureMessage = "自动路由失败: " + messageText;
+            completeTurnSafely(turnContext, "", AgencyAgentChatHistoryService.STATUS_FAILED, failureMessage);
             return Flux.just(AgencyAgentChatStreamEventVO.builder()
+                    .sessionId(turnContext.getSessionId())
                     .type("ERROR")
                     .routeStatus("FAILED")
-                    .message("自动路由失败: " + messageText)
+                    .message(failureMessage)
                     .build());
         }
     }
 
     private Flux<AgencyAgentChatStreamEventVO> runAgentStream(AgentEntry agent, String message, String historyJson,
-            AttachmentContext attachmentContext) {
+            AttachmentContext attachmentContext, AgencyAgentChatHistoryService.TurnContext turnContext) {
         String systemPrompt = buildSystemPrompt(readMarkdown(agent));
         String userPrompt = buildUserPrompt(message, historyJson, attachmentContext.text());
+        StringBuilder assistantBuffer = new StringBuilder();
+        String currentSessionId = turnContext == null ? null : turnContext.getSessionId();
         Flux<AgencyAgentChatStreamEventVO> modelStream = chatClientBuilder.defaultSystem(systemPrompt)
                 .build()
                 .prompt()
                 .user(userPrompt)
                 .stream()
                 .content()
-                .map(delta -> buildStreamEvent(agent, "DELTA", delta, null, null))
-                .concatWithValues(buildStreamEvent(agent, "DONE", null, null, "完成"))
+                .map(delta -> buildStreamEvent(agent, "DELTA", delta, null, null, currentSessionId))
+                .concatWithValues(buildStreamEvent(agent, "DONE", null, null, "完成", currentSessionId))
                 .onErrorResume(e -> {
                     log.error("Agent 工作台流式运行失败, id={}", agent.getId(), e);
                     String errorMessage = StringUtils.hasText(e.getMessage()) ? e.getMessage() : "模型流式调用失败";
-                    return Flux.just(buildStreamEvent(agent, "ERROR", null, null, "Agent 运行失败: " + errorMessage));
+                    return Flux.just(buildStreamEvent(agent, "ERROR", null, null,
+                            "Agent 运行失败: " + errorMessage, currentSessionId));
                 });
 
         return Flux.concat(
-                Flux.just(buildStreamEvent(agent, "META", null, attachmentContext.attachments(), null)),
-                modelStream);
+                Flux.just(buildStreamEvent(agent, "META", null, attachmentContext.attachments(), null, currentSessionId)),
+                modelStream)
+                .doOnNext(event -> {
+                    if ("DELTA".equals(event.getType()) && event.getContent() != null) {
+                        assistantBuffer.append(event.getContent());
+                    } else if ("DONE".equals(event.getType())) {
+                        completeTurnSafely(turnContext, assistantBuffer.toString(),
+                                AgencyAgentChatHistoryService.STATUS_DONE, null);
+                    } else if ("ERROR".equals(event.getType())) {
+                        completeTurnSafely(turnContext, assistantBuffer.toString(),
+                                AgencyAgentChatHistoryService.STATUS_FAILED, event.getMessage());
+                    }
+                })
+                .doOnCancel(() -> completeTurnSafely(turnContext, assistantBuffer.toString(),
+                        AgencyAgentChatHistoryService.STATUS_FAILED, "客户端取消连接"));
     }
 
     private AgencyAgentChatStreamEventVO buildStreamEvent(AgentEntry agent, String type, String content,
-            List<AgencyAgentAttachmentVO> attachments, String message) {
+            List<AgencyAgentAttachmentVO> attachments, String message, String sessionId) {
         return AgencyAgentChatStreamEventVO.builder()
+                .sessionId(sessionId)
                 .type(type)
                 .agentId(agent.getId())
                 .agentName(agent.getName())
@@ -404,6 +472,41 @@ public class AgencyAgentService {
                 .attachments(attachments)
                 .message(message)
                 .build();
+    }
+
+    private Flux<AgencyAgentChatStreamEventVO> completeSingleAutoRouteEvent(
+            AgencyAgentChatHistoryService.TurnContext turnContext,
+            AgencyAgentChatStreamEventVO event) {
+        AgencyAgentChatStreamEventVO eventWithSession = withSessionId(event, turnContext.getSessionId());
+        completeTurnSafely(turnContext, eventWithSession.getContent(),
+                AgencyAgentChatHistoryService.STATUS_DONE, null);
+        return Flux.just(eventWithSession);
+    }
+
+    private AgencyAgentChatStreamEventVO withSessionId(AgencyAgentChatStreamEventVO event, String sessionId) {
+        event.setSessionId(sessionId);
+        return event;
+    }
+
+    private void recordAutoRouteAgentSafely(AgencyAgentChatHistoryService.TurnContext turnContext, AgentEntry agent) {
+        try {
+            chatHistoryService.recordAutoRouteAgent(turnContext, agent.getId(), agent.getName(), agent.getDepartmentName());
+        } catch (Exception e) {
+            log.warn("记录自动路由命中 Agent 失败, sessionId={}", turnContext == null ? null : turnContext.getSessionId(), e);
+        }
+    }
+
+    private void completeTurnSafely(AgencyAgentChatHistoryService.TurnContext turnContext,
+            String assistantMessage, String status, String errorMessage) {
+        try {
+            chatHistoryService.completeTurn(turnContext, assistantMessage, status, errorMessage);
+        } catch (Exception e) {
+            log.warn("更新 Agent 聊天历史失败, sessionId={}", turnContext == null ? null : turnContext.getSessionId(), e);
+        }
+    }
+
+    private String errorMessageOf(Exception e, String fallback) {
+        return StringUtils.hasText(e.getMessage()) ? e.getMessage() : fallback;
     }
 
     private AgentRouteDecision routeAgent(String message, String historyJson, String attachmentText, String lastAgentId) {

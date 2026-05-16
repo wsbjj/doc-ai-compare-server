@@ -1,16 +1,22 @@
 package fun.bujj.docaicompareserver.controller;
 
 import fun.bujj.docaicompareserver.common.Result;
+import fun.bujj.docaicompareserver.common.security.LoginIdProvider;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentChatResponseVO;
+import fun.bujj.docaicompareserver.model.vo.AgencyAgentChatSessionDetailVO;
+import fun.bujj.docaicompareserver.model.vo.AgencyAgentChatSessionVO;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentChatStreamEventVO;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentDepartmentVO;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentDetailVO;
 import fun.bujj.docaicompareserver.model.vo.AgencyAgentSummaryVO;
+import fun.bujj.docaicompareserver.service.AgencyAgentChatHistoryService;
 import fun.bujj.docaicompareserver.service.AgencyAgentService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -32,6 +38,8 @@ import java.util.List;
 public class AgencyAgentController {
 
     private final AgencyAgentService agencyAgentService;
+    private final AgencyAgentChatHistoryService chatHistoryService;
+    private final LoginIdProvider loginIdProvider;
 
     @GetMapping("/departments")
     public Result<List<AgencyAgentDepartmentVO>> getDepartments() {
@@ -54,14 +62,42 @@ public class AgencyAgentController {
         }
     }
 
+    @GetMapping("/chat-sessions")
+    public Result<List<AgencyAgentChatSessionVO>> listChatSessions(
+            @RequestParam(value = "limit", defaultValue = "50") int limit) {
+        String loginId = currentLoginId();
+        if (!StringUtils.hasText(loginId)) {
+            return Result.unauthorized("请先登录");
+        }
+        return Result.success(chatHistoryService.listSessionsForOwner(loginId, limit));
+    }
+
+    @GetMapping("/chat-sessions/{id}")
+    public Result<AgencyAgentChatSessionDetailVO> getChatSession(@PathVariable String id) {
+        String loginId = currentLoginId();
+        if (!StringUtils.hasText(loginId)) {
+            return Result.unauthorized("请先登录");
+        }
+        AgencyAgentChatSessionDetailVO detail = chatHistoryService.getSessionDetailForOwner(id, loginId);
+        if (detail == null) {
+            return Result.error("会话不存在或无权查看");
+        }
+        return Result.success(detail);
+    }
+
     @PostMapping(value = "/agents/{id}/chat", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public Result<AgencyAgentChatResponseVO> chat(
             @PathVariable String id,
             @RequestParam(value = "message", required = false) String message,
             @RequestParam(value = "historyJson", required = false) String historyJson,
-            @RequestParam(value = "files", required = false) List<MultipartFile> files) {
+            @RequestParam(value = "files", required = false) List<MultipartFile> files,
+            @RequestParam(value = "sessionId", required = false) String sessionId) {
+        String loginId = currentLoginId();
+        if (!StringUtils.hasText(loginId)) {
+            return Result.unauthorized("请先登录");
+        }
         try {
-            return Result.success(agencyAgentService.chat(id, message, historyJson, files));
+            return Result.success(agencyAgentService.chat(id, message, historyJson, files, loginId, sessionId));
         } catch (IllegalArgumentException e) {
             return Result.error(e.getMessage());
         } catch (Exception e) {
@@ -77,14 +113,19 @@ public class AgencyAgentController {
             @PathVariable String id,
             @RequestParam(value = "message", required = false) String message,
             @RequestParam(value = "historyJson", required = false) String historyJson,
-            @RequestParam(value = "files", required = false) List<MultipartFile> files) {
+            @RequestParam(value = "files", required = false) List<MultipartFile> files,
+            @RequestParam(value = "sessionId", required = false) String sessionId) {
+        String loginId = currentLoginId();
+        if (!StringUtils.hasText(loginId)) {
+            return unauthorizedStream();
+        }
         try {
             return ResponseEntity.ok()
                     .header("X-Accel-Buffering", "no")
                     .header("Cache-Control", "no-cache")
                     .header("Connection", "keep-alive")
                     .contentType(MediaType.TEXT_EVENT_STREAM)
-                    .body(agencyAgentService.chatStream(id, message, historyJson, files));
+                    .body(agencyAgentService.chatStream(id, message, historyJson, files, loginId, sessionId));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest()
                     .contentType(MediaType.TEXT_EVENT_STREAM)
@@ -110,14 +151,19 @@ public class AgencyAgentController {
             @RequestParam(value = "message", required = false) String message,
             @RequestParam(value = "historyJson", required = false) String historyJson,
             @RequestParam(value = "lastAgentId", required = false) String lastAgentId,
-            @RequestParam(value = "files", required = false) List<MultipartFile> files) {
+            @RequestParam(value = "files", required = false) List<MultipartFile> files,
+            @RequestParam(value = "sessionId", required = false) String sessionId) {
+        String loginId = currentLoginId();
+        if (!StringUtils.hasText(loginId)) {
+            return unauthorizedStream();
+        }
         try {
             return ResponseEntity.ok()
                     .header("X-Accel-Buffering", "no")
                     .header("Cache-Control", "no-cache")
                     .header("Connection", "keep-alive")
                     .contentType(MediaType.TEXT_EVENT_STREAM)
-                    .body(agencyAgentService.autoChatStream(message, historyJson, lastAgentId, files));
+                    .body(agencyAgentService.autoChatStream(message, historyJson, lastAgentId, files, loginId, sessionId));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest()
                     .contentType(MediaType.TEXT_EVENT_STREAM)
@@ -134,5 +180,18 @@ public class AgencyAgentController {
                             .message("Agent 自动路由失败: " + e.getMessage())
                             .build()));
         }
+    }
+
+    private String currentLoginId() {
+        return loginIdProvider.currentLoginId().orElse(null);
+    }
+
+    private ResponseEntity<Flux<AgencyAgentChatStreamEventVO>> unauthorizedStream() {
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                .contentType(MediaType.TEXT_EVENT_STREAM)
+                .body(Flux.just(AgencyAgentChatStreamEventVO.builder()
+                        .type("ERROR")
+                        .message("请先登录")
+                        .build()));
     }
 }
