@@ -16,6 +16,7 @@ import lombok.NoArgsConstructor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.reader.tika.TikaDocumentReader;
 import org.springframework.core.io.ByteArrayResource;
@@ -59,16 +60,20 @@ public class AgencyAgentService {
     private static final int MAX_HISTORY_CHARS = 6_000;
     private static final int MAX_ROUTER_HISTORY_CHARS = 3_000;
     private static final int ROUTER_MAX_ATTEMPTS = 3;
+    private static final int ROUTER_CANDIDATE_LIMIT = 10;
     private static final double ROUTE_CONFIDENCE_THRESHOLD = 0.72;
     private static final double ROUTE_MIN_CONFIDENCE_GAP = 0.08;
+    private static final double ROUTE_MIN_PREFILTER_SCORE = 2.0;
     private static final String ATTACHMENT_TRUNCATED_MARKER = "\n\n[附件内容过长，已截取部分文本]";
     private static final String ROUTE_STATUS_MATCHED = "MATCHED";
     private static final String ROUTE_STATUS_NEEDS_CLARIFICATION = "NEEDS_CLARIFICATION";
     private static final String ROUTE_STATUS_WORKBENCH_HELP = "WORKBENCH_HELP";
+    private static final String ROUTE_STATUS_DIRECT_REPLY = "DIRECT_REPLY";
     private static final Set<String> VALID_ROUTE_STATUSES = Set.of(
             ROUTE_STATUS_MATCHED,
             ROUTE_STATUS_NEEDS_CLARIFICATION,
-            ROUTE_STATUS_WORKBENCH_HELP);
+            ROUTE_STATUS_WORKBENCH_HELP,
+            ROUTE_STATUS_DIRECT_REPLY);
     private static final Set<String> WORKBENCH_HELP_EXACT_MESSAGES = Set.of(
             "帮助",
             "help",
@@ -156,6 +161,82 @@ public class AgencyAgentService {
             "润色",
             "改写",
             "翻译");
+    private static final Set<String> DIRECT_REPLY_EXACT_MESSAGES = Set.of(
+            "你好",
+            "您好",
+            "hello",
+            "hi",
+            "hey",
+            "哈喽",
+            "嗨",
+            "在吗",
+            "在不在",
+            "谢谢",
+            "感谢",
+            "多谢",
+            "辛苦了",
+            "thankyou",
+            "thanks",
+            "thx",
+            "再见",
+            "拜拜",
+            "bye",
+            "goodbye",
+            "好的",
+            "好",
+            "ok",
+            "okay",
+            "收到",
+            "明白",
+            "嗯");
+    private static final List<String> DIRECT_REPLY_MESSAGE_FRAGMENTS = List.of(
+            "早上好",
+            "上午好",
+            "下午好",
+            "晚上好",
+            "你好呀",
+            "您好呀");
+    private static final List<RouteKeywordRule> ROUTE_KEYWORD_RULES = List.of(
+            new RouteKeywordRule(
+                    List.of("vue", "react", "angular", "前端", "页面", "界面", "组件", "css", "html", "登录页", "web"),
+                    List.of("frontend", "前端", "web", "vue", "react", "angular", "ui", "css", "html"),
+                    4.0),
+            new RouteKeywordRule(
+                    List.of("后端", "接口", "api", "数据库", "数据表", "表结构", "服务端", "spring", "java", "mysql", "postgresql"),
+                    List.of("backend", "后端", "api", "数据库", "服务端", "架构", "database", "spring", "java", "postgresql", "mysql"),
+                    4.0),
+            new RouteKeywordRule(
+                    List.of("文案", "营销", "小红书", "公众号", "抖音", "推广", "种草", "品牌", "内容", "广告"),
+                    List.of("marketing", "营销", "内容", "文案", "小红书", "公众号", "抖音", "广告", "品牌"),
+                    4.0),
+            new RouteKeywordRule(
+                    List.of("销售", "客户", "商机", "成交", "线索", "销售支持", "客户管理"),
+                    List.of("sales", "销售", "客户", "商机", "成交", "线索"),
+                    4.0),
+            new RouteKeywordRule(
+                    List.of("数据", "报表", "分析", "指标", "看板", "统计", "etl", "excel"),
+                    List.of("data", "数据", "报表", "分析", "指标", "看板", "etl", "excel"),
+                    3.6),
+            new RouteKeywordRule(
+                    List.of("测试", "bug", "缺陷", "用例", "质量", "qa", "自动化测试"),
+                    List.of("testing", "测试", "bug", "缺陷", "用例", "质量", "qa"),
+                    3.8),
+            new RouteKeywordRule(
+                    List.of("法务", "法律", "合规", "合同", "隐私", "条款"),
+                    List.of("legal", "法务", "法律", "合规", "合同", "隐私", "条款"),
+                    3.8),
+            new RouteKeywordRule(
+                    List.of("设计", "ux", "ui", "交互", "视觉", "原型"),
+                    List.of("design", "设计", "ux", "ui", "交互", "视觉", "原型"),
+                    3.2),
+            new RouteKeywordRule(
+                    List.of("产品", "需求", "prd", "路线图", "用户故事"),
+                    List.of("product", "产品", "需求", "prd", "路线图", "用户故事"),
+                    3.2),
+            new RouteKeywordRule(
+                    List.of("论文", "学术", "研究", "文献", "摘要"),
+                    List.of("academic", "学术", "研究", "文献", "摘要", "论文"),
+                    3.2));
 
     private final ObjectMapper objectMapper;
     private final ChatClient.Builder chatClientBuilder;
@@ -257,9 +338,15 @@ public class AgencyAgentService {
         if (isWorkbenchHelpQuestion(userMessage, attachmentContext.text())) {
             return Flux.just(buildWorkbenchHelpEvent());
         }
+        if (isDirectReplyQuestion(userMessage, attachmentContext.text())) {
+            return Flux.just(buildDirectReplyEvent(userMessage));
+        }
 
         try {
             AgentRouteDecision decision = routeAgent(userMessage, historyJson, attachmentContext.text(), lastAgentId);
+            if (ROUTE_STATUS_DIRECT_REPLY.equals(decision.getStatus())) {
+                return Flux.just(buildDirectReplyEvent(userMessage));
+            }
             if (ROUTE_STATUS_WORKBENCH_HELP.equals(decision.getStatus())) {
                 return Flux.just(buildWorkbenchHelpEvent());
             }
@@ -320,8 +407,13 @@ public class AgencyAgentService {
     }
 
     private AgentRouteDecision routeAgent(String message, String historyJson, String attachmentText, String lastAgentId) {
-        String basePrompt = buildRouterUserPrompt(message, historyJson, attachmentText, lastAgentId);
-        return routeAgentWithCaller(basePrompt, (systemPrompt, userPrompt) -> chatClientBuilder.defaultSystem(systemPrompt)
+        List<AgentEntry> routeCandidates = shortlistRouteCandidates(message, historyJson, attachmentText, lastAgentId);
+        if (routeCandidates.isEmpty()) {
+            return buildNoCandidateClarificationDecision();
+        }
+
+        String basePrompt = buildRouterUserPrompt(message, historyJson, attachmentText, lastAgentId, routeCandidates);
+        return routeAgentWithCaller(basePrompt, routeCandidates, (systemPrompt, userPrompt) -> chatClientBuilder.defaultSystem(systemPrompt)
                 .build()
                 .prompt()
                 .user(userPrompt)
@@ -330,6 +422,16 @@ public class AgencyAgentService {
     }
 
     AgentRouteDecision routeAgentWithCaller(String basePrompt, RouteModelCaller caller) {
+        return routeAgentWithCaller(basePrompt, null, caller);
+    }
+
+    AgentRouteDecision routeAgentWithCaller(String basePrompt, List<AgentEntry> allowedAgents, RouteModelCaller caller) {
+        BeanOutputConverter<AgentRouteDecision> converter =
+                new BeanOutputConverter<>(AgentRouteDecision.class, objectMapper);
+        Set<String> allowedAgentIds = allowedAgents == null ? Set.of() : allowedAgents.stream()
+                .map(AgentEntry::getId)
+                .collect(Collectors.toSet());
+        String basePromptWithFormat = appendRouterFormat(basePrompt, converter);
         String repairInstruction = null;
         String lastRaw = null;
         Exception lastError = null;
@@ -337,11 +439,11 @@ public class AgencyAgentService {
 
         for (int attempt = 1; attempt <= ROUTER_MAX_ATTEMPTS; attempt++) {
             String userPrompt = repairInstruction == null
-                    ? basePrompt
-                    : buildRouterRepairPrompt(basePrompt, lastRaw, repairInstruction);
+                    ? basePromptWithFormat
+                    : buildRouterRepairPrompt(basePromptWithFormat, lastRaw, repairInstruction);
             try {
                 lastRaw = caller.call(buildRouterSystemPrompt(), userPrompt);
-                return validateRouteDecision(readRouteDecision(objectMapper, lastRaw));
+                return validateRouteDecision(readRouteDecision(converter, lastRaw), allowedAgentIds);
             } catch (RouteDecisionException e) {
                 lastError = e;
                 repairInstruction = e.getMessage();
@@ -362,21 +464,18 @@ public class AgencyAgentService {
 
     private String buildRouterSystemPrompt() {
         return "你是 Agent 工作台的自动路由器。Agent 本质是 skill，你需要根据用户输入选择最适合的 skill。\n"
-                + "你只能从下面 catalog 中选择 agentId，不允许编造。\n"
-                + "当用户意图清晰且单个 Agent 明显最合适时，输出 status=MATCHED。\n"
-                + "当用户意图过于宽泛、多个 Agent 接近、或最高置信度低于 0.72 时，输出 status=NEEDS_CLARIFICATION。\n"
-                + "当用户询问你是谁、你能做什么、有哪些能力或 Agent、怎么用、自动路由是什么、帮助等工作台元问题时，输出 status=WORKBENCH_HELP，不要匹配或执行 Agent。\n"
+                + "你只能从用户消息里的候选 Agent Catalog 中选择 agentId，不允许编造。\n"
+                + "不是所有输入都必须匹配 Agent：清晰任务才输出 status=MATCHED。\n"
+                + "当用户意图过于宽泛、候选接近、或最高置信度低于 0.72 时，输出 status=NEEDS_CLARIFICATION。\n"
                 + "如果 lastAgentId 与本轮明显连续，优先保持同一个 Agent；如果用户明显换了任务领域，则重新匹配。\n"
                 + "只输出一个 JSON 对象，不要 Markdown、不要解释、不要代码块。\n"
-                + "status 只能是 MATCHED、NEEDS_CLARIFICATION、WORKBENCH_HELP。\n"
+                + "status 只能是 MATCHED、NEEDS_CLARIFICATION。\n"
                 + "JSON 字段固定为：status, agentId, confidence, reason, clarificationQuestion, candidates。\n"
-                + "WORKBENCH_HELP 不需要 agentId 和 candidates。\n"
-                + "confidence 使用 0 到 1 的数字。candidates 最多 3 个，每个包含 agentId, confidence, reason。\n\n"
-                + "【Agent Catalog】\n"
-                + buildAgentCatalogForRouter();
+                + "confidence 使用 0 到 1 的数字。candidates 最多 3 个，每个包含 agentId, confidence, reason。";
     }
 
-    private String buildRouterUserPrompt(String message, String historyJson, String attachmentText, String lastAgentId) {
+    private String buildRouterUserPrompt(String message, String historyJson, String attachmentText, String lastAgentId,
+            List<AgentEntry> routeCandidates) {
         String normalizedLastAgentId = trimToNull(lastAgentId);
         AgentEntry lastAgent = normalizedLastAgentId == null ? null : agentById.get(normalizedLastAgentId);
         String history = clip(normalizeHistory(historyJson), MAX_ROUTER_HISTORY_CHARS);
@@ -394,9 +493,14 @@ public class AgencyAgentService {
         if (StringUtils.hasText(clippedAttachmentText)) {
             prompt.append("【附件抽取文本摘要】\n").append(clippedAttachmentText).append("\n\n");
         }
+        prompt.append("【候选 Agent Catalog】\n").append(buildAgentCatalogForRouter(routeCandidates)).append("\n\n");
         prompt.append("【用户当前输入】\n").append(message == null ? "" : message.trim()).append("\n\n");
-        prompt.append("请根据上述信息输出路由 JSON。");
+        prompt.append("请只在候选 Agent 中判断。任务明确则 MATCHED；任务方向不清或候选难以区分则 NEEDS_CLARIFICATION。");
         return prompt.toString();
+    }
+
+    private String appendRouterFormat(String basePrompt, BeanOutputConverter<AgentRouteDecision> converter) {
+        return basePrompt + "\n\n【输出格式】\n" + converter.getFormat();
     }
 
     private String buildRouterRepairPrompt(String basePrompt, String lastRaw, String repairInstruction) {
@@ -408,8 +512,8 @@ public class AgencyAgentService {
                 + "请重新输出一个严格符合 schema 的 JSON 对象。";
     }
 
-    private String buildAgentCatalogForRouter() {
-        return agents.stream()
+    private String buildAgentCatalogForRouter(List<AgentEntry> catalogAgents) {
+        return catalogAgents.stream()
                 .map(agent -> "- id: " + safeCatalogText(agent.getId())
                         + " | name: " + safeCatalogText(agent.getName())
                         + " | department: " + safeCatalogText(agent.getDepartmentName())
@@ -427,8 +531,14 @@ public class AgencyAgentService {
     }
 
     static AgentRouteDecision readRouteDecision(ObjectMapper objectMapper, String raw) {
+        BeanOutputConverter<AgentRouteDecision> converter =
+                new BeanOutputConverter<>(AgentRouteDecision.class, objectMapper);
+        return readRouteDecision(converter, raw);
+    }
+
+    private static AgentRouteDecision readRouteDecision(BeanOutputConverter<AgentRouteDecision> converter, String raw) {
         try {
-            return objectMapper.readValue(extractFirstJsonObject(raw), AgentRouteDecision.class);
+            return converter.convert(extractFirstJsonObject(raw));
         } catch (Exception e) {
             throw new RouteDecisionException("路由模型没有输出可解析的 JSON 对象: " + e.getMessage(), e);
         }
@@ -448,6 +558,10 @@ public class AgencyAgentService {
     }
 
     AgentRouteDecision validateRouteDecision(AgentRouteDecision decision) {
+        return validateRouteDecision(decision, Set.of());
+    }
+
+    private AgentRouteDecision validateRouteDecision(AgentRouteDecision decision, Set<String> allowedAgentIds) {
         if (decision == null) {
             throw new RouteDecisionException("路由结果为空");
         }
@@ -462,12 +576,14 @@ public class AgencyAgentService {
         }
         decision.setStatus(status);
         decision.setConfidence(normalizeConfidence(decision.getConfidence()));
-        normalizeCandidates(decision);
+        normalizeCandidates(decision, allowedAgentIds);
 
-        if (ROUTE_STATUS_WORKBENCH_HELP.equals(status)) {
+        if (ROUTE_STATUS_WORKBENCH_HELP.equals(status) || ROUTE_STATUS_DIRECT_REPLY.equals(status)) {
             decision.setAgentId(null);
             if (!StringUtils.hasText(decision.getReason())) {
-                decision.setReason("用户询问 Agent 工作台或自动路由能力");
+                decision.setReason(ROUTE_STATUS_WORKBENCH_HELP.equals(status)
+                        ? "用户询问 Agent 工作台或自动路由能力"
+                        : "用户输入为问候、感谢、确认等非任务消息");
             }
             return decision;
         }
@@ -480,7 +596,7 @@ public class AgencyAgentService {
         }
 
         String agentId = trimToNull(decision.getAgentId());
-        if (agentId == null || !agentById.containsKey(agentId)) {
+        if (agentId == null || !agentById.containsKey(agentId) || !isAllowedAgent(agentId, allowedAgentIds)) {
             throw new RouteDecisionException("MATCHED 状态下 agentId 不存在或不在 catalog 中: " + decision.getAgentId());
         }
         decision.setAgentId(agentId);
@@ -498,7 +614,11 @@ public class AgencyAgentService {
         return decision;
     }
 
-    private void normalizeCandidates(AgentRouteDecision decision) {
+    private boolean isAllowedAgent(String agentId, Set<String> allowedAgentIds) {
+        return allowedAgentIds == null || allowedAgentIds.isEmpty() || allowedAgentIds.contains(agentId);
+    }
+
+    private void normalizeCandidates(AgentRouteDecision decision, Set<String> allowedAgentIds) {
         List<RouteCandidate> candidates = Optional.ofNullable(decision.getCandidates()).orElse(List.of()).stream()
                 .filter(Objects::nonNull)
                 .filter(candidate -> StringUtils.hasText(candidate.getAgentId()))
@@ -507,6 +627,7 @@ public class AgencyAgentService {
                     candidate.setConfidence(normalizeConfidence(candidate.getConfidence()));
                 })
                 .filter(candidate -> agentById.containsKey(candidate.getAgentId()))
+                .filter(candidate -> isAllowedAgent(candidate.getAgentId(), allowedAgentIds))
                 .limit(3)
                 .collect(Collectors.toCollection(ArrayList::new));
         decision.setCandidates(candidates);
@@ -548,6 +669,122 @@ public class AgencyAgentService {
         return Math.max(0.0, Math.min(1.0, confidence));
     }
 
+    List<String> previewRouteCandidateIds(String message, String historyJson, String attachmentText, String lastAgentId) {
+        return shortlistRouteCandidates(message, historyJson, attachmentText, lastAgentId).stream()
+                .map(AgentEntry::getId)
+                .toList();
+    }
+
+    private List<AgentEntry> shortlistRouteCandidates(String message, String historyJson, String attachmentText,
+            String lastAgentId) {
+        if (agents.isEmpty()) {
+            return List.of();
+        }
+
+        String queryText = String.join("\n",
+                Optional.ofNullable(message).orElse(""),
+                clip(normalizeHistory(historyJson), MAX_ROUTER_HISTORY_CHARS),
+                clip(Optional.ofNullable(attachmentText).orElse(""), MAX_ROUTER_HISTORY_CHARS));
+        String normalizedQuery = normalizeRouteSearchText(queryText);
+        if (!StringUtils.hasText(normalizedQuery)) {
+            return List.of();
+        }
+
+        Set<String> queryTerms = extractRouteQueryTerms(normalizedQuery);
+        String normalizedLastAgentId = trimToNull(lastAgentId);
+
+        return agents.stream()
+                .map(agent -> new ScoredAgent(agent, scoreRouteAgent(agent, normalizedQuery, queryTerms, normalizedLastAgentId)))
+                .filter(item -> item.score() >= ROUTE_MIN_PREFILTER_SCORE)
+                .sorted(Comparator
+                        .comparingDouble(ScoredAgent::score).reversed()
+                        .thenComparing(item -> Optional.ofNullable(item.agent().getOrder()).orElse(Integer.MAX_VALUE)))
+                .limit(ROUTER_CANDIDATE_LIMIT)
+                .map(ScoredAgent::agent)
+                .toList();
+    }
+
+    private double scoreRouteAgent(AgentEntry agent, String normalizedQuery, Set<String> queryTerms,
+            String normalizedLastAgentId) {
+        String agentText = normalizeRouteSearchText(String.join(" ",
+                Optional.ofNullable(agent.getId()).orElse(""),
+                Optional.ofNullable(agent.getName()).orElse(""),
+                Optional.ofNullable(agent.getDescription()).orElse(""),
+                Optional.ofNullable(agent.getDepartmentName()).orElse(""),
+                Optional.ofNullable(agent.getDepartmentEnglishName()).orElse(""),
+                Optional.ofNullable(agent.getSourcePath()).orElse("")));
+
+        double score = 0.0;
+        String agentName = normalizeRouteSearchText(agent.getName());
+        if (StringUtils.hasText(agentName) && normalizedQuery.contains(agentName)) {
+            score += 8.0;
+        }
+        if (StringUtils.hasText(agent.getId()) && normalizedQuery.contains(agent.getId().toLowerCase(Locale.ROOT))) {
+            score += 8.0;
+        }
+        if (Objects.equals(agent.getId(), normalizedLastAgentId)) {
+            score += 0.8;
+        }
+
+        for (RouteKeywordRule rule : ROUTE_KEYWORD_RULES) {
+            if (containsAny(normalizedQuery, rule.triggers()) && containsAny(agentText, rule.agentTerms())) {
+                score += rule.weight();
+            }
+        }
+
+        for (String term : queryTerms) {
+            if (agentText.contains(term)) {
+                score += isAscii(term) ? 1.6 : 1.2;
+            }
+        }
+        return score;
+    }
+
+    private static Set<String> extractRouteQueryTerms(String normalizedQuery) {
+        Set<String> terms = ROUTE_KEYWORD_RULES.stream()
+                .flatMap(rule -> rule.triggers().stream())
+                .map(AgencyAgentService::normalizeRouteSearchText)
+                .filter(StringUtils::hasText)
+                .filter(normalizedQuery::contains)
+                .collect(Collectors.toSet());
+
+        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("[a-z0-9+#.]{2,}").matcher(normalizedQuery);
+        while (matcher.find()) {
+            terms.add(matcher.group());
+        }
+        return terms;
+    }
+
+    private static boolean containsAny(String text, List<String> terms) {
+        if (!StringUtils.hasText(text)) {
+            return false;
+        }
+        return terms.stream()
+                .map(AgencyAgentService::normalizeRouteSearchText)
+                .filter(StringUtils::hasText)
+                .anyMatch(text::contains);
+    }
+
+    private static boolean isAscii(String value) {
+        return value != null && value.chars().allMatch(ch -> ch < 128);
+    }
+
+    private static String normalizeRouteSearchText(String value) {
+        return Optional.ofNullable(value).orElse("")
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("[\\s\\p{Punct}，。！？、；：：“”‘’（）【】《》「」『』]+", " ")
+                .trim();
+    }
+
+    private AgentRouteDecision buildNoCandidateClarificationDecision() {
+        AgentRouteDecision decision = new AgentRouteDecision();
+        decision.setStatus(ROUTE_STATUS_NEEDS_CLARIFICATION);
+        decision.setConfidence(0.0);
+        decision.setClarificationQuestion("请再补充一下你要完成的任务类型，例如前端页面、后端接口、营销文案、数据分析或销售支持。");
+        decision.setCandidates(List.of());
+        return decision;
+    }
+
     static boolean isWorkbenchHelpQuestion(String message, String attachmentText) {
         if (!StringUtils.hasText(message) || StringUtils.hasText(attachmentText)) {
             return false;
@@ -566,6 +803,22 @@ public class AgencyAgentService {
         return WORKBENCH_HELP_MESSAGE_FRAGMENTS.stream().anyMatch(normalized::contains);
     }
 
+    static boolean isDirectReplyQuestion(String message, String attachmentText) {
+        if (!StringUtils.hasText(message) || StringUtils.hasText(attachmentText)) {
+            return false;
+        }
+
+        String normalized = normalizeWorkbenchHelpText(message);
+        if (!StringUtils.hasText(normalized) || looksLikeUserTask(normalized)) {
+            return false;
+        }
+        if (DIRECT_REPLY_EXACT_MESSAGES.contains(normalized)) {
+            return true;
+        }
+        return normalized.length() <= 12
+                && DIRECT_REPLY_MESSAGE_FRAGMENTS.stream().anyMatch(normalized::contains);
+    }
+
     private static boolean looksLikeUserTask(String normalized) {
         return WORKBENCH_HELP_TASK_MARKERS.stream().anyMatch(normalized::contains);
     }
@@ -575,6 +828,30 @@ public class AgencyAgentService {
                 .toLowerCase(Locale.ROOT)
                 .replaceAll("[\\s\\p{Punct}，。！？、；：：“”‘’（）【】《》「」『』]+", "")
                 .trim();
+    }
+
+    private AgencyAgentChatStreamEventVO buildDirectReplyEvent(String message) {
+        String normalized = normalizeWorkbenchHelpText(message);
+        String content;
+        if (Set.of("谢谢", "感谢", "多谢", "辛苦了", "thankyou", "thanks", "thx").contains(normalized)) {
+            content = "不客气。你可以继续描述要做的任务，我会自动匹配合适的 Agent。";
+        } else if (Set.of("再见", "拜拜", "bye", "goodbye").contains(normalized)) {
+            content = "好的，随时回来继续。";
+        } else if (Set.of("好的", "好", "ok", "okay", "收到", "明白", "嗯").contains(normalized)) {
+            content = "收到。你可以继续补充任务目标，我会帮你选择合适的 Agent。";
+        } else {
+            content = "你好！请直接描述你想完成的任务，比如做页面、写文案、分析数据或检查代码，我会自动选择合适的 Agent。";
+        }
+
+        return AgencyAgentChatStreamEventVO.builder()
+                .type("ROUTE")
+                .routeStatus(ROUTE_STATUS_DIRECT_REPLY)
+                .content(content)
+                .message("直接回复")
+                .reason("用户输入为问候、感谢、确认等非任务消息")
+                .requiresConfirmation(false)
+                .candidates(List.of())
+                .build();
     }
 
     private AgencyAgentChatStreamEventVO buildWorkbenchHelpEvent() {
@@ -955,6 +1232,12 @@ public class AgencyAgentService {
                 || lowerName.endsWith(".gif")
                 || lowerName.endsWith(".webp")
                 || lowerName.endsWith(".bmp");
+    }
+
+    private record RouteKeywordRule(List<String> triggers, List<String> agentTerms, double weight) {
+    }
+
+    private record ScoredAgent(AgentEntry agent, double score) {
     }
 
     private record AttachmentContext(String text, List<AgencyAgentAttachmentVO> attachments) {

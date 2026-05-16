@@ -16,6 +16,36 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AgencyAgentServiceRoutingTest {
 
     @Test
+    void returnsDirectReplyForGreetingWithoutCallingRouter() {
+        AgencyAgentService service = new AgencyAgentService(new ObjectMapper(), null);
+
+        List<AgencyAgentChatStreamEventVO> events =
+                service.autoChatStream("你好", null, null, null).collectList().block();
+
+        assertEquals(1, events.size());
+        AgencyAgentChatStreamEventVO event = events.get(0);
+        assertEquals("ROUTE", event.getType());
+        assertEquals("DIRECT_REPLY", event.getRouteStatus());
+        assertNull(event.getAgentId());
+        assertTrue(event.getContent().contains("自动选择合适的 Agent"));
+    }
+
+    @Test
+    void returnsDirectReplyForThanksAndFarewellWithoutCallingRouter() {
+        AgencyAgentService service = new AgencyAgentService(new ObjectMapper(), null);
+
+        List<AgencyAgentChatStreamEventVO> thanksEvents =
+                service.autoChatStream("谢谢", null, null, null).collectList().block();
+        List<AgencyAgentChatStreamEventVO> byeEvents =
+                service.autoChatStream("bye", null, null, null).collectList().block();
+
+        assertEquals("DIRECT_REPLY", thanksEvents.get(0).getRouteStatus());
+        assertEquals("DIRECT_REPLY", byeEvents.get(0).getRouteStatus());
+        assertTrue(thanksEvents.get(0).getContent().contains("不客气"));
+        assertTrue(byeEvents.get(0).getContent().contains("随时回来"));
+    }
+
+    @Test
     void returnsWorkbenchHelpForCapabilityQuestionWithoutCallingRouter() {
         AgencyAgentService service = new AgencyAgentService(new ObjectMapper(), null);
 
@@ -47,6 +77,39 @@ class AgencyAgentServiceRoutingTest {
     @Test
     void doesNotTreatBusinessTaskContainingHelpPhraseAsWorkbenchHelp() {
         assertFalse(AgencyAgentService.isWorkbenchHelpQuestion("帮我写一份自动路由是什么的介绍文档", null));
+    }
+
+    @Test
+    void doesNotTreatGreetingWithTaskAsDirectReply() {
+        assertFalse(AgencyAgentService.isDirectReplyQuestion("你好，帮我做一个 Vue 登录页", null));
+    }
+
+    @Test
+    void prefiltersFrontendAndDatabaseCandidates() throws Exception {
+        AgencyAgentService service = new AgencyAgentService(new ObjectMapper(), null);
+        service.loadIndex();
+
+        List<String> frontendCandidates = service.previewRouteCandidateIds("帮我做一个 Vue 登录页", null, null, null);
+        List<String> databaseCandidates = service.previewRouteCandidateIds("帮我设计数据库表", null, null, null);
+
+        assertTrue(frontendCandidates.contains("engineering-frontend-developer"));
+        assertTrue(databaseCandidates.contains("engineering-database-optimizer")
+                || databaseCandidates.contains("engineering-backend-architect"));
+        assertTrue(frontendCandidates.size() <= 10);
+        assertTrue(databaseCandidates.size() <= 10);
+    }
+
+    @Test
+    void returnsClarificationWhenPrefilterFindsNoReliableCandidate() throws Exception {
+        AgencyAgentService service = new AgencyAgentService(new ObjectMapper(), null);
+        service.loadIndex();
+
+        List<AgencyAgentChatStreamEventVO> events =
+                service.autoChatStream("帮我处理一下", null, null, null).collectList().block();
+
+        assertEquals(1, events.size());
+        assertEquals("NEEDS_CLARIFICATION", events.get(0).getRouteStatus());
+        assertTrue(events.get(0).getContent().contains("请再补充一下"));
     }
 
     @Test
