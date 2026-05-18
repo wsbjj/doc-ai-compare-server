@@ -10,8 +10,11 @@ import fun.bujj.docaicompareserver.service.MinioService;
 import fun.bujj.docaicompareserver.service.PaperTaskService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.util.HashMap;
@@ -57,11 +60,7 @@ public class PaperTaskController {
             } else {
                 paperTaskService.runCheckSync(task.getId());
                 task = paperTaskService.getTaskForOwner(task.getId(), loginId);
-                String downloadUrl = null;
-                try {
-                    downloadUrl = minioService.getPresignedUrl(task.getMinioUrl());
-                } catch (Exception ignored) {
-                }
+                String downloadUrl = buildPaperFileDownloadUrl(task);
                 return Result.success(toVO(task, downloadUrl, parseReport(task.getResultJson())));
             }
         } catch (Exception e) {
@@ -99,11 +98,7 @@ public class PaperTaskController {
         if (task == null) {
             return Result.error("任务不存在或无权查看");
         }
-        String downloadUrl = null;
-        try {
-            downloadUrl = minioService.getPresignedUrl(task.getMinioUrl());
-        } catch (Exception ignored) {
-        }
+        String downloadUrl = buildPaperFileDownloadUrl(task);
         PaperQualityReport report = parseReport(task.getResultJson());
         return Result.success(toVO(task, downloadUrl, report));
     }
@@ -124,9 +119,8 @@ public class PaperTaskController {
         try {
             // Rebuild on explicit report requests so old PDFs pick up the latest template.
             String objectKey = paperTaskService.ensureReportPdfForTask(task, true);
-            String fileName = "paper-report-" + task.getId() + ".pdf";
-            String viewUrl = minioService.getPresignedUrl(objectKey, 1, "inline; filename=\"" + fileName + "\"");
-            String downloadUrl = minioService.getPresignedUrl(objectKey, 1, "attachment; filename=\"" + fileName + "\"");
+            String viewUrl = buildPaperReportViewUrl(task.getId());
+            String downloadUrl = buildPaperReportDownloadUrl(task.getId());
             Map<String, String> data = new HashMap<>(3);
             data.put("viewUrl", viewUrl);
             data.put("downloadUrl", downloadUrl);
@@ -136,6 +130,37 @@ public class PaperTaskController {
             log.warn("获取质检报告 PDF 地址失败: taskId={}", taskId, e);
             return Result.error("获取质检报告 PDF 失败: " + e.getMessage());
         }
+    }
+
+    /**
+     * 下载当前登录用户的质检原文。
+     */
+    @GetMapping("/file/{taskId}/download")
+    public ResponseEntity<StreamingResponseBody> downloadPaperFile(@PathVariable String taskId) {
+        String loginId = loginIdProvider.currentLoginId().orElse(null);
+        if (!StringUtils.hasText(loginId)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        PaperTask task = paperTaskService.getTaskForOwner(taskId, loginId);
+        if (task == null || !StringUtils.hasText(task.getMinioUrl())) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
+        }
+        try {
+            return minioService.streamObject(task.getMinioUrl(), task.getFileName(), false);
+        } catch (Exception e) {
+            log.warn("Stream paper file failed: taskId={}", taskId, e);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+        }
+    }
+
+    @GetMapping("/report/{taskId}/pdf-view")
+    public ResponseEntity<StreamingResponseBody> viewReportPdf(@PathVariable String taskId) {
+        return streamReportPdf(taskId, true);
+    }
+
+    @GetMapping("/report/{taskId}/pdf-download")
+    public ResponseEntity<StreamingResponseBody> downloadReportPdf(@PathVariable String taskId) {
+        return streamReportPdf(taskId, false);
     }
 
     /**
@@ -169,6 +194,42 @@ public class PaperTaskController {
                 .report(report)
                 .createTime(task.getCreateTime())
                 .build();
+    }
+
+    private ResponseEntity<StreamingResponseBody> streamReportPdf(String taskId, boolean inline) {
+        String loginId = loginIdProvider.currentLoginId().orElse(null);
+        if (!StringUtils.hasText(loginId)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        PaperTask task = paperTaskService.getTaskForOwner(taskId, loginId);
+        if (task == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
+        }
+        try {
+            String objectKey = paperTaskService.ensureReportPdfForTask(task, false);
+            String fileName = "paper-report-" + task.getId() + ".pdf";
+            return minioService.streamObject(objectKey, fileName, inline);
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).build();
+        } catch (Exception e) {
+            log.warn("Stream paper report PDF failed: taskId={}", taskId, e);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+        }
+    }
+
+    private String buildPaperFileDownloadUrl(PaperTask task) {
+        if (task == null || !StringUtils.hasText(task.getId()) || !StringUtils.hasText(task.getMinioUrl())) {
+            return null;
+        }
+        return minioService.buildAppUrl("/api/paper/file/" + task.getId() + "/download");
+    }
+
+    private String buildPaperReportViewUrl(String taskId) {
+        return minioService.buildAppUrl("/api/paper/report/" + taskId + "/pdf-view");
+    }
+
+    private String buildPaperReportDownloadUrl(String taskId) {
+        return minioService.buildAppUrl("/api/paper/report/" + taskId + "/pdf-download");
     }
 
     private PaperQualityReport parseReport(String resultJson) {

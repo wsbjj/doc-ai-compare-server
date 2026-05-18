@@ -8,8 +8,11 @@ import fun.bujj.docaicompareserver.service.biz.DocCompareLogService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.util.List;
 import java.util.Map;
@@ -68,8 +71,10 @@ public class DocCompareLogController {
             return Result.error("该记录暂无已生成的 PDF 报告");
         }
         try {
-            String downloadUrl = minioService.getPresignedUrl(vo.getReportPdfObject().trim());
+            String viewUrl = buildCompareReportViewUrl(id);
+            String downloadUrl = buildCompareReportDownloadUrl(id);
             Map<String, String> data = new HashMap<>(2);
+            data.put("viewUrl", viewUrl);
             data.put("downloadUrl", downloadUrl);
             return Result.success(data);
         } catch (Exception e) {
@@ -77,4 +82,40 @@ public class DocCompareLogController {
         }
     }
 
+    @GetMapping("/compare-log/{id}/report-pdf/view")
+    @Operation(summary = "查看对比报告 PDF", description = "仅本人记录；后端代理 MinIO 文件流")
+    public ResponseEntity<StreamingResponseBody> viewCompareReportPdf(@PathVariable Long id) {
+        return streamCompareReportPdf(id, true);
+    }
+
+    @GetMapping("/compare-log/{id}/report-pdf/download")
+    @Operation(summary = "下载对比报告 PDF", description = "仅本人记录；后端代理 MinIO 文件流")
+    public ResponseEntity<StreamingResponseBody> downloadCompareReportPdf(@PathVariable Long id) {
+        return streamCompareReportPdf(id, false);
+    }
+
+    private ResponseEntity<StreamingResponseBody> streamCompareReportPdf(Long id, boolean inline) {
+        String loginId = loginIdProvider.currentLoginId().orElse(null);
+        if (!StringUtils.hasText(loginId)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        DocCompareLogVO vo = docCompareLogService.getCompareLogDetailForOwner(id, loginId);
+        if (vo == null || !StringUtils.hasText(vo.getReportPdfObject())) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
+        }
+        try {
+            String fileName = "compare-report-" + vo.getId() + ".pdf";
+            return minioService.streamObject(vo.getReportPdfObject().trim(), fileName, inline);
+        } catch (Exception e) {
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+        }
+    }
+
+    private String buildCompareReportViewUrl(Long id) {
+        return minioService.buildAppUrl("/api/dashboard/compare-log/" + id + "/report-pdf/view");
+    }
+
+    private String buildCompareReportDownloadUrl(Long id) {
+        return minioService.buildAppUrl("/api/dashboard/compare-log/" + id + "/report-pdf/download");
+    }
 }

@@ -7,9 +7,9 @@ import fun.bujj.docaicompareserver.common.utils.SemanticTextSplitter;
 import fun.bujj.docaicompareserver.mapper.DocFileRecordMapper;
 import fun.bujj.docaicompareserver.model.entity.DocFileRecord;
 import fun.bujj.docaicompareserver.model.vo.FileSimilarityVO;
+import fun.bujj.docaicompareserver.service.MinioService;
 import fun.bujj.docaicompareserver.service.ai.tool.RerankService;
 import io.minio.*;
-import io.minio.http.Method;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.document.Document;
@@ -29,7 +29,6 @@ import java.io.InputStream;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -44,6 +43,7 @@ public class KnowledgeBaseService {
     private final HybridSearchService hybridSearchService;
     private final ParentDocumentStore parentDocumentStore;
     private final DocumentEnricher documentEnricher;
+    private final MinioService minioService;
 
     @Value("${minio.bucket-name:doc-files}")
     private String bucketName;
@@ -430,26 +430,19 @@ public class KnowledgeBaseService {
     }
 
     /**
-     * 获取文件的临时预览/下载链接 (Presigned URL)
+     * 获取后端代理预览链接，避免浏览器直连 MinIO 端口。
      */
     public String getFilePreviewUrl(String docId) {
+        getFileRecord(docId);
+        return minioService.buildAppUrl("/api/knowledge/file/" + docId + "/preview");
+    }
+
+    public DocFileRecord getFileRecord(String docId) {
         DocFileRecord record = docFileRecordMapper.selectById(docId);
         if (record == null) {
             throw new RuntimeException("文档不存在");
         }
-
-        try {
-            return minioClient.getPresignedObjectUrl(
-                    GetPresignedObjectUrlArgs.builder()
-                            .bucket(bucketName)
-                            .object(record.getStoragePath())
-                            .method(Method.GET)
-                            .expiry(1, TimeUnit.HOURS)
-                            .build());
-        } catch (Exception e) {
-            log.error("生成预览链接失败", e);
-            throw new RuntimeException("无法获取文件链接");
-        }
+        return record;
     }
 
     /** 与知识库比对：合并查询最大字符数，避免单次 embedding 超长且仅 1 次向量请求 */

@@ -1,11 +1,16 @@
 package fun.bujj.docaicompareserver.controller;
 
 import fun.bujj.docaicompareserver.common.Result;
+import fun.bujj.docaicompareserver.model.entity.DocFileRecord;
 import fun.bujj.docaicompareserver.model.vo.*;
+import fun.bujj.docaicompareserver.service.MinioService;
 import fun.bujj.docaicompareserver.service.ai.rag.KnowledgeBaseService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.ai.document.Document;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.util.List;
@@ -17,6 +22,7 @@ import java.util.stream.Collectors;
 public class KnowledgeController {
 
     private final KnowledgeBaseService knowledgeBaseService;
+    private final MinioService minioService;
 
     /**
      * 上传文档到知识库（同步，适合小文件）
@@ -77,6 +83,18 @@ public class KnowledgeController {
     public Result<FilePreviewVO> getPreviewUrl(@PathVariable String docId) {
         String url = knowledgeBaseService.getFilePreviewUrl(docId);
         return Result.success(FilePreviewVO.builder().docId(docId).url(url).build());
+    }
+
+    @GetMapping("/file/{docId}/preview")
+    public ResponseEntity<StreamingResponseBody> previewFile(@PathVariable String docId) {
+        try {
+            DocFileRecord record = knowledgeBaseService.getFileRecord(docId);
+            return minioService.streamObject(record.getStoragePath(), record.getFileName(), true);
+        } catch (RuntimeException e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
+        } catch (Exception e) {
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+        }
     }
 
     /**

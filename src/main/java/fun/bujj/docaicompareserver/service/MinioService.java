@@ -2,23 +2,28 @@ package fun.bujj.docaicompareserver.service;
 
 import io.minio.*;
 import io.minio.errors.ErrorResponseException;
-import io.minio.http.Method;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.concurrent.TimeUnit;
+import java.net.URLConnection;
+import java.nio.charset.StandardCharsets;
 
 import cn.hutool.crypto.digest.DigestUtil;
 
 /**
- * MinIO 通用服务：论文文件上传、下载流、预签名 URL。
+ * MinIO 通用服务：论文文件上传、下载流、后端代理响应。
  * 与知识库共用同一 MinIO Bucket，路径前缀区分（paper/）。
  */
 @Slf4j
@@ -30,6 +35,9 @@ public class MinioService {
 
     @Value("${minio.bucket-name:doc-files}")
     private String bucketName;
+
+    @Value("${app.base-url:}")
+    private String appBaseUrl;
 
     private static final String PAPER_PREFIX = "paper/";
 
@@ -157,30 +165,91 @@ public class MinioService {
                         .build());
     }
 
-    /**
-     * 获取预签名下载 URL，默认 1 小时有效
-     */
-    public String getPresignedUrl(String objectName, int expiryHours) throws Exception {
-        return getPresignedUrl(objectName, expiryHours, null);
-    }
-
-    public String getPresignedUrl(String objectName, int expiryHours, String contentDisposition) throws Exception {
-        Map<String, String> extraQueryParams = new HashMap<>(1);
-        if (contentDisposition != null && !contentDisposition.isBlank()) {
-            extraQueryParams.put("response-content-disposition", contentDisposition);
-        }
-        return minioClient.getPresignedObjectUrl(
-                GetPresignedObjectUrlArgs.builder()
+    public StatObjectResponse statObject(String objectName) throws Exception {
+        return minioClient.statObject(
+                StatObjectArgs.builder()
                         .bucket(bucketName)
                         .object(objectName)
-                        .method(Method.GET)
-                        .expiry(expiryHours, TimeUnit.HOURS)
-                        .extraQueryParams(extraQueryParams)
                         .build());
     }
 
-    public String getPresignedUrl(String objectName) throws Exception {
-        return getPresignedUrl(objectName, 1);
+    public ResponseEntity<StreamingResponseBody> streamObject(String objectName, String fileName, boolean inline) throws Exception {
+        if (!StringUtils.hasText(objectName)) {
+            throw new IllegalArgumentException("MinIO object name is empty");
+        }
+        String normalizedObjectName = objectName.trim();
+        StatObjectResponse stat = statObject(normalizedObjectName);
+        String safeFileName = resolveFileName(fileName, normalizedObjectName);
+        String contentType = resolveContentType(stat.contentType(), safeFileName);
+
+        StreamingResponseBody body = outputStream -> {
+            try (InputStream inputStream = getObjectStream(normalizedObjectName)) {
+                inputStream.transferTo(outputStream);
+            } catch (Exception e) {
+                throw new IOException("Failed to stream MinIO object: " + normalizedObjectName, e);
+            }
+        };
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(parseMediaType(contentType));
+        if (stat.size() >= 0) {
+            headers.setContentLength(stat.size());
+        }
+        headers.setContentDisposition(ContentDisposition.builder(inline ? "inline" : "attachment")
+                .filename(safeFileName, StandardCharsets.UTF_8)
+                .build());
+        headers.setCacheControl("no-store");
+
+        return ResponseEntity.ok()
+                .headers(headers)
+                .body(body);
+    }
+
+    public String buildAppUrl(String path) {
+        if (!StringUtils.hasText(path)) {
+            return path;
+        }
+        String normalizedPath = path.startsWith("/") ? path : "/" + path;
+        if (!StringUtils.hasText(appBaseUrl)) {
+            return normalizedPath;
+        }
+        String base = appBaseUrl.trim();
+        while (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        return base + normalizedPath;
+    }
+
+    private static String resolveFileName(String fileName, String objectName) {
+        String candidate = StringUtils.hasText(fileName) ? fileName.trim() : null;
+        if (!StringUtils.hasText(candidate) && StringUtils.hasText(objectName)) {
+            int slash = objectName.lastIndexOf('/');
+            candidate = slash >= 0 ? objectName.substring(slash + 1) : objectName;
+        }
+        if (!StringUtils.hasText(candidate)) {
+            candidate = "file";
+        }
+        return candidate
+                .replace('\r', '_')
+                .replace('\n', '_')
+                .replace('\\', '_')
+                .replace('/', '_');
+    }
+
+    private static String resolveContentType(String objectContentType, String fileName) {
+        if (StringUtils.hasText(objectContentType)) {
+            return objectContentType.trim();
+        }
+        String guessed = URLConnection.guessContentTypeFromName(fileName);
+        return StringUtils.hasText(guessed) ? guessed : MediaType.APPLICATION_OCTET_STREAM_VALUE;
+    }
+
+    private static MediaType parseMediaType(String contentType) {
+        try {
+            return MediaType.parseMediaType(contentType);
+        } catch (Exception ignored) {
+            return MediaType.APPLICATION_OCTET_STREAM;
+        }
     }
 
     private void ensureBucket() throws Exception {

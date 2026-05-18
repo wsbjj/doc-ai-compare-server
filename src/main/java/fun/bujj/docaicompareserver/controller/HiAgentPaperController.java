@@ -15,7 +15,10 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayInputStream;
@@ -72,11 +75,7 @@ public class HiAgentPaperController {
 
             paperTaskService.runCheckSync(task.getId());
             task = paperTaskService.getTask(task.getId());
-            String downloadUrl = null;
-            try {
-                downloadUrl = minioService.getPresignedUrl(task.getMinioUrl());
-            } catch (Exception ignored) {
-            }
+            String downloadUrl = buildHiAgentFileDownloadUrl(task);
             return Result.success(toVO(task, downloadUrl, parseReport(task.getResultJson())));
         } catch (Exception e) {
             log.error("HiAgent 提交论文质检失败, fileUrl={}", fileUrl, e);
@@ -99,12 +98,22 @@ public class HiAgentPaperController {
         if (task == null) {
             return Result.error("任务不存在");
         }
-        String downloadUrl = null;
-        try {
-            downloadUrl = minioService.getPresignedUrl(task.getMinioUrl());
-        } catch (Exception ignored) {
-        }
+        String downloadUrl = buildHiAgentFileDownloadUrl(task);
         return Result.success(toVO(task, downloadUrl, parseReport(task.getResultJson())));
+    }
+
+    @GetMapping("/file/{taskId}/download")
+    public ResponseEntity<StreamingResponseBody> downloadPaperFile(@PathVariable String taskId) {
+        PaperTask task = paperTaskService.getTask(taskId);
+        if (task == null || task.getMinioUrl() == null || task.getMinioUrl().isBlank()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
+        }
+        try {
+            return minioService.streamObject(task.getMinioUrl(), task.getFileName(), false);
+        } catch (Exception e) {
+            log.warn("Stream HiAgent paper file failed: taskId={}", taskId, e);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+        }
     }
 
     private UrlFileData downloadFile(String fileUrl) throws IOException {
@@ -186,6 +195,13 @@ public class HiAgentPaperController {
         if (ct.contains("word")) return ".docx";
         if (ct.contains("text/plain")) return ".txt";
         return ".docx";
+    }
+
+    private String buildHiAgentFileDownloadUrl(PaperTask task) {
+        if (task == null || task.getId() == null || task.getMinioUrl() == null || task.getMinioUrl().isBlank()) {
+            return null;
+        }
+        return minioService.buildAppUrl("/api/hiagent/paper/file/" + task.getId() + "/download");
     }
 
     private PaperTaskVO toVO(PaperTask task, String downloadUrl, PaperQualityReport report) {
