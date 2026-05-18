@@ -8,10 +8,17 @@ import org.springframework.ai.chat.prompt.PromptTemplate;
 import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.ai.model.chat.client.autoconfigure.ChatClientAutoConfiguration;
+import org.springframework.ai.model.openai.autoconfigure.OpenAiChatAutoConfiguration;
+import org.springframework.ai.model.openai.autoconfigure.OpenAiEmbeddingAutoConfiguration;
+import org.springframework.ai.model.tool.autoconfigure.ToolCallingAutoConfiguration;
 import org.springframework.ai.reader.tika.TikaDocumentReader;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
+import org.springframework.ai.retry.autoconfigure.SpringAiRetryAutoConfiguration;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.core.io.FileSystemResource;
 
@@ -20,10 +27,19 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 
-@SpringBootTest(properties = {
-        "spring.autoconfigure.exclude=org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration"
-})
+@SpringBootTest(classes = DocCompareBusinessTest.AiOnlyTestConfiguration.class)
 public class DocCompareBusinessTest {
+
+    @TestConfiguration
+    @ImportAutoConfiguration({
+            SpringAiRetryAutoConfiguration.class,
+            ToolCallingAutoConfiguration.class,
+            OpenAiChatAutoConfiguration.class,
+            OpenAiEmbeddingAutoConfiguration.class,
+            ChatClientAutoConfiguration.class
+    })
+    static class AiOnlyTestConfiguration {
+    }
 
     @Autowired
     private EmbeddingModel embeddingModel;

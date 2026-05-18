@@ -1,0 +1,2 @@
+org.springframework.boot.env.EnvironmentPostProcessor=\
+fun.bujj.docaicompareserver.config.DotenvEnvironmentPostProcessor
