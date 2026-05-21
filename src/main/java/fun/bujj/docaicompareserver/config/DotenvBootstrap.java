@@ -8,7 +8,7 @@ import java.nio.file.Paths;
 
 /**
  * 在 Spring 启动前把仓库根目录的 .env 写入 {@link System#setProperty}，
- * 确保 {@code application.properties} 里 {@code ${SILICONFLOW_API_KEY}} 等占位符能被解析
+ * 确保 {@code application.properties} 里 {@code ${OPENAI_API_KEY}} 等占位符能被解析
  *（部分 IDE / Spring AI 绑定时机早于仅靠 {@link DotenvEnvironmentPostProcessor} 注入的 Environment）。
  */
 public final class DotenvBootstrap {

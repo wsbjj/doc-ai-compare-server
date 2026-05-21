@@ -21,7 +21,7 @@
 |------|------|
 | 核心框架 | Spring Boot 3.5.9 + Java 17 |
 | AI 框架 | Spring AI 1.0.0-M6 |
-| 大语言模型 | DeepSeek-V3.2 (SiliconFlow API) |
+| 大语言模型 | DeepSeek-V3.2 (OpenAI 兼容 API) |
 | 向量模型 | Qwen3-Embedding-0.6B (1024维) |
 | 重排序模型 | Qwen3-Reranker-0.6B |
 | 数据库 | PostgreSQL 16 + pgvector 扩展 |
@@ -261,7 +261,7 @@ CREATE TABLE vector_store (
 
 ```properties
 # AI模型API
-spring.ai.openai.base-url=https://api.siliconflow.cn
+spring.ai.openai.base-url=https://mdapi.hstc.edu.cn
 spring.ai.openai.api-key=<YOUR_API_KEY>
 
 # 数据库
@@ -287,7 +287,7 @@ minio.bucket-name=doc-files
 
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
-| `SILICONFLOW_API_KEY` | AI模型API密钥 | - |
+| `OPENAI_API_KEY` | AI模型API密钥 | - |
 | `DB_HOST` | 数据库主机 | localhost |
 | `DB_PORT` | 数据库端口 | 5432 |
 | `DB_NAME` | 数据库名 | doc_ai_db |
@@ -322,7 +322,7 @@ docker build -t doc-ai-compare-server .
 # 运行容器
 docker run -d \
   -p 8082:8082 \
-  -e SILICONFLOW_API_KEY=sk-xxx \
+  -e OPENAI_API_KEY=sk-xxx \
   -e SPRING_DATASOURCE_URL=jdbc:postgresql://host.docker.internal:5432/doc_ai_db \
   doc-ai-compare-server
 ```
@@ -477,7 +477,7 @@ AI调用需配置重试机制（HttpClientConfig已配置）：
 ### 问题: AI调用超时
 检查：
 1. API密钥是否有效
-2. 网络是否可达 api.siliconflow.cn
+2. 网络是否可达配置的 OpenAI 兼容 API 地址
 3. 模型名称是否正确: `deepseek-ai/DeepSeek-V3.2`
 
 ### 问题: 文件上传失败

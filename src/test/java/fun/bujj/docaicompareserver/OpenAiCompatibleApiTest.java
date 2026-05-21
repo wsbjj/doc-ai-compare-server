@@ -7,7 +7,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 
 @SpringBootTest
-public class SiliconFlowTest {
+public class OpenAiCompatibleApiTest {
 
     @Autowired
     private EmbeddingModel embeddingModel; // 自动注入向量模型 (BGE-M3)
@@ -16,7 +16,7 @@ public class SiliconFlowTest {
     private ChatClient.Builder chatClientBuilder; // 自动注入 ChatClient 构建器
 
     @Test
-    public void testSiliconFlowIntegration() {
+    public void testOpenAiCompatibleApiIntegration() {
         // 0. 准备工作：构建 ChatClient 实例
         ChatClient chatClient = chatClientBuilder.build();
 
@@ -26,7 +26,7 @@ public class SiliconFlowTest {
         // ==========================================
         // 第一部分：向量相似度对比 (Embedding)
         // ==========================================
-        System.out.println(">>> 1. 正在调用硅基流动 BGE-M3 模型生成向量...");
+        System.out.println(">>> 1. 正在调用 OpenAI 兼容 API 生成向量...");
 
         float[] vector1 = embeddingModel.embed(text1);
         float[] vector2 = embeddingModel.embed(text2);
@@ -38,7 +38,7 @@ public class SiliconFlowTest {
         // ==========================================
         // 第二部分：大模型语义分析 (Chat / LLM)
         // ==========================================
-        System.out.println("\n>>> 2. 正在调用硅基流动 DeepSeek-V3 模型进行分析...");
+        System.out.println("\n>>> 2. 正在调用 OpenAI 兼容 API 模型进行分析...");
 
         String prompt = "请比较这两句话的区别，简要概括核心差异：" + text1 + " 和 " + text2;
 

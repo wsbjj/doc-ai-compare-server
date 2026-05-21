@@ -16,7 +16,7 @@ import java.util.Map;
 
 /**
  * 在加载 application.properties 之前，从项目运行目录下的 .env 读入键值，
- * 注入到 Environment，从而解析 {@code ${SILICONFLOW_API_KEY}} 等占位符。
+ * 注入到 Environment，从而解析 {@code ${OPENAI_API_KEY}} 等占位符。
  * <p>
  * 工作目录一般为仓库根目录（{@code mvn spring-boot:run}、IDE 默认如此）；
  * 系统环境变量同名时优先于 .env。

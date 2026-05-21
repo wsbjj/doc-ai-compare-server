@@ -12,7 +12,7 @@
 |------|----------|
 | **核心框架** | Spring Boot 3.5.9 + Java 17 |
 | **AI 框架** | Spring AI 1.0.0-M6 |
-| **大语言模型** | DeepSeek-V3.2 (通过 SiliconFlow API) |
+| **大语言模型** | DeepSeek-V3.2 (通过 OpenAI 兼容 API) |
 | **向量模型** | Qwen3-Embedding-0.6B |
 | **重排序模型** | Qwen3-Reranker-0.6B |
 | **数据库** | PostgreSQL + pgvector 扩展 |
@@ -386,9 +386,9 @@ spring.application.name=doc-ai-compare-server
 server.port=8082
 
 # ==================== AI 模型配置 ====================
-# SiliconFlow API 配置
-spring.ai.openai.base-url=https://api.siliconflow.cn
-spring.ai.openai.api-key=${SILICONFLOW_API_KEY:your-api-key}
+# OpenAI 兼容 API 配置
+spring.ai.openai.base-url=https://mdapi.hstc.edu.cn
+spring.ai.openai.api-key=${OPENAI_API_KEY:your-api-key}
 
 # 对话模型配置 (DeepSeek-V3.2)
 spring.ai.openai.chat.options.model=deepseek-ai/DeepSeek-V3.2
@@ -581,7 +581,7 @@ services:
       SPRING_DATASOURCE_PASSWORD: password
       SPRING_DATA_REDIS_HOST: redis
       MINIO_ENDPOINT: http://minio:9000
-      SILICONFLOW_API_KEY: your-api-key
+      OPENAI_API_KEY: your-api-key
     depends_on:
       - postgres
       - redis
@@ -653,7 +653,7 @@ cd doc-ai-compare-server
 java -jar target/doc-ai-compare-server-0.0.1-SNAPSHOT.jar
 
 # 或使用环境变量
-export SILICONFLOW_API_KEY=your-api-key
+export OPENAI_API_KEY=your-api-key
 java -jar target/doc-ai-compare-server-0.0.1-SNAPSHOT.jar
 ```
 
@@ -784,6 +784,5 @@ CREATE EXTENSION IF NOT EXISTS vector;
 
 - [Spring AI](https://spring.io/projects/spring-ai) - AI 应用开发框架
 - [pgvector](https://github.com/pgvector/pgvector) - PostgreSQL 向量扩展
-- [SiliconFlow](https://siliconflow.cn/) - AI 模型 API 服务
 - [DeepSeek](https://www.deepseek.com/) - 大语言模型
 - [Qwen](https://github.com/QwenLM/Qwen) - 向量与重排序模型
