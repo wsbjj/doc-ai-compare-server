@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.github.yulichang.wrapper.MPJLambdaWrapper; // 必须有这个 import
 import fun.bujj.docaicompareserver.mapper.DocCompareLogMapper;
 import fun.bujj.docaicompareserver.mapper.DocFileRecordMapper;
+import fun.bujj.docaicompareserver.mapper.PaperTaskMapper;
 import fun.bujj.docaicompareserver.model.dto.DocCompareSaveDTO;
 import fun.bujj.docaicompareserver.model.entity.DocCompareLog;
 import fun.bujj.docaicompareserver.model.entity.DocFileRecord;
@@ -18,6 +19,7 @@ import org.springframework.util.StringUtils;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -30,29 +32,16 @@ import java.util.Map;
 public class DocCompareLogService extends ServiceImpl<DocCompareLogMapper, DocCompareLog> {
 
     private final DocFileRecordMapper docFileRecordMapper;
+    private final PaperTaskMapper paperTaskMapper;
 
     /**
      * 获取仪表盘统计数据；对比类指标仅统计 {@code createBy} 对应用户（学号/工号）。
      */
     public Map<String, Object> getDashboardData(String createBy) {
-        Map<String, Object> result = new HashMap<>();
+        Map<String, Object> result = defaultDashboardData();
+        fillKnowledgeStats(result);
 
         if (!StringUtils.hasText(createBy)) {
-            result.put("today_count", 0L);
-            result.put("avg_sim", BigDecimal.ZERO);
-            result.put("high_risk_count", 0L);
-            result.put("yesterday_count", 0L);
-            result.put("yesterday_avg_sim", BigDecimal.ZERO);
-            result.put("avg_time", 0.0);
-            result.put("total_saved_hours", BigDecimal.ZERO);
-            result.put("count_change_percent", "0.0");
-            result.put("avg_sim_percent", BigDecimal.ZERO.setScale(1, RoundingMode.HALF_UP));
-            result.put("sim_change_percent", "0.0");
-            result.put("avg_time_sec", "0.0");
-            Long totalDocs = docFileRecordMapper.selectCount(null);
-            Long weeklyNew = docFileRecordMapper.selectWeeklyNewCount();
-            result.put("total_docs", totalDocs);
-            result.put("weekly_new_docs", weeklyNew);
             return result;
         }
 
@@ -60,57 +49,155 @@ public class DocCompareLogService extends ServiceImpl<DocCompareLogMapper, DocCo
 
         // 1. 今日统计
         Map<String, Object> todayStats = baseMapper.selectTodayStats(owner);
-        if (todayStats != null) {
-            result.putAll(todayStats);
-        }
+        putAllIfPresent(result, todayStats);
 
         // 2. 昨日统计（计算环比）
         Map<String, Object> yesterdayStats = baseMapper.selectYesterdayStats(owner);
-        if (todayStats != null && yesterdayStats != null) {
-            // 今日对比次数环比
-            long todayCount = ((Number) todayStats.getOrDefault("today_count", 0)).longValue();
-            long yesterdayCount = ((Number) yesterdayStats.getOrDefault("yesterday_count", 0)).longValue();
-            if (yesterdayCount > 0) {
-                double countChange = ((todayCount - yesterdayCount) * 100.0) / yesterdayCount;
-                result.put("count_change_percent", String.format("%.1f", countChange));
-            } else {
-                result.put("count_change_percent", "0.0");
-            }
+        putAllIfPresent(result, yesterdayStats);
+        long todayCount = asLong(result.get("today_count"));
+        long yesterdayCount = asLong(result.get("yesterday_count"));
+        if (yesterdayCount > 0) {
+            double countChange = ((todayCount - yesterdayCount) * 100.0) / yesterdayCount;
+            result.put("count_change_percent", String.format("%.1f", countChange));
+        }
 
-            // 平均相似度环比
-            BigDecimal todaySim = new BigDecimal(todayStats.getOrDefault("avg_sim", 0).toString());
-            BigDecimal yesterdaySim = new BigDecimal(yesterdayStats.getOrDefault("yesterday_avg_sim", 0).toString());
-            result.put("avg_sim_percent", todaySim.multiply(new BigDecimal(100)).setScale(1, RoundingMode.HALF_UP));
-
-            if (yesterdaySim.compareTo(BigDecimal.ZERO) > 0) {
-                BigDecimal simChange = todaySim.subtract(yesterdaySim)
-                        .divide(yesterdaySim, 4, RoundingMode.HALF_UP)
-                        .multiply(new BigDecimal(100));
-                result.put("sim_change_percent", simChange.setScale(1, RoundingMode.HALF_UP).toString());
-            } else {
-                result.put("sim_change_percent", "0.0");
-            }
+        BigDecimal todaySim = asBigDecimal(result.get("avg_sim"));
+        BigDecimal yesterdaySim = asBigDecimal(result.get("yesterday_avg_sim"));
+        result.put("avg_sim_percent", todaySim.multiply(new BigDecimal(100)).setScale(1, RoundingMode.HALF_UP));
+        if (yesterdaySim.compareTo(BigDecimal.ZERO) > 0) {
+            BigDecimal simChange = todaySim.subtract(yesterdaySim)
+                    .divide(yesterdaySim, 4, RoundingMode.HALF_UP)
+                    .multiply(new BigDecimal(100));
+            result.put("sim_change_percent", simChange.setScale(1, RoundingMode.HALF_UP).toString());
         }
 
         // 3. 效能统计
         Map<String, Object> efficiencyStats = baseMapper.selectEfficiencyStats(owner);
-        if (efficiencyStats != null) {
-            result.putAll(efficiencyStats);
-
-            // 转换平均耗时为秒
-            if (efficiencyStats.get("avg_time") != null) {
-                double ms = Double.parseDouble(efficiencyStats.get("avg_time").toString());
-                result.put("avg_time_sec", String.format("%.1f", ms / 1000.0));
-            }
+        putAllIfPresent(result, efficiencyStats);
+        if (result.get("avg_time") != null) {
+            double ms = asBigDecimal(result.get("avg_time")).doubleValue();
+            result.put("avg_time_sec", String.format("%.1f", ms / 1000.0));
         }
 
-        // 4. 文档总数 + 本周新增
-        Long totalDocs = docFileRecordMapper.selectCount(null);
-        Long weeklyNew = docFileRecordMapper.selectWeeklyNewCount();
-        result.put("total_docs", totalDocs);
-        result.put("weekly_new_docs", weeklyNew);
+        // 4. 扩展统计：近 7 日、累计、风险分布、质检概览
+        putAllIfPresent(result, baseMapper.selectWeeklyStats(owner));
+        putAllIfPresent(result, baseMapper.selectTotalStats(owner));
+        result.put("risk_distribution", buildRiskDistribution(baseMapper.selectRiskDistribution(owner)));
+        List<Map<String, Object>> trend = baseMapper.selectSevenDayTrend(owner);
+        result.put("seven_day_trend", trend == null ? List.of() : trend);
+        putAllIfPresent(result, paperTaskMapper.selectDashboardStats(owner));
+        normalizeExtendedStats(result);
 
         return result;
+    }
+
+    private Map<String, Object> defaultDashboardData() {
+        Map<String, Object> result = new HashMap<>();
+        result.put("today_count", 0L);
+        result.put("avg_sim", BigDecimal.ZERO);
+        result.put("high_risk_count", 0L);
+        result.put("yesterday_count", 0L);
+        result.put("yesterday_avg_sim", BigDecimal.ZERO);
+        result.put("avg_time", 0.0);
+        result.put("total_saved_hours", BigDecimal.ZERO);
+        result.put("count_change_percent", "0.0");
+        result.put("avg_sim_percent", BigDecimal.ZERO.setScale(1, RoundingMode.HALF_UP));
+        result.put("sim_change_percent", "0.0");
+        result.put("avg_time_sec", "0.0");
+        result.put("total_docs", 0L);
+        result.put("weekly_new_docs", 0L);
+        result.put("weekly_compare_count", 0L);
+        result.put("weekly_high_risk_count", 0L);
+        result.put("total_compare_count", 0L);
+        result.put("report_generated_count", 0L);
+        result.put("risk_distribution", buildRiskDistribution(null));
+        result.put("seven_day_trend", List.of());
+        result.put("paper_total_count", 0L);
+        result.put("paper_processing_count", 0L);
+        result.put("paper_completed_count", 0L);
+        result.put("paper_failed_count", 0L);
+        result.put("paper_avg_score", BigDecimal.ZERO.setScale(1, RoundingMode.HALF_UP));
+        return result;
+    }
+
+    private void fillKnowledgeStats(Map<String, Object> result) {
+        Long totalDocs = docFileRecordMapper.selectCount(null);
+        Long weeklyNew = docFileRecordMapper.selectWeeklyNewCount();
+        result.put("total_docs", totalDocs == null ? 0L : totalDocs);
+        result.put("weekly_new_docs", weeklyNew == null ? 0L : weeklyNew);
+    }
+
+    private void putAllIfPresent(Map<String, Object> result, Map<String, Object> source) {
+        if (source != null && !source.isEmpty()) {
+            result.putAll(source);
+        }
+    }
+
+    private Map<String, Long> buildRiskDistribution(Map<String, Object> raw) {
+        Map<String, Long> distribution = new LinkedHashMap<>();
+        distribution.put("HIGH", asLong(lookup(raw, "HIGH")));
+        distribution.put("MEDIUM", asLong(lookup(raw, "MEDIUM")));
+        distribution.put("LOW", asLong(lookup(raw, "LOW")));
+        return distribution;
+    }
+
+    private Object lookup(Map<String, Object> raw, String key) {
+        if (raw == null) {
+            return null;
+        }
+        Object value = raw.get(key);
+        if (value != null) {
+            return value;
+        }
+        return raw.get(key.toLowerCase());
+    }
+
+    private void normalizeExtendedStats(Map<String, Object> result) {
+        String[] countKeys = {
+                "weekly_compare_count",
+                "weekly_high_risk_count",
+                "total_compare_count",
+                "report_generated_count",
+                "paper_total_count",
+                "paper_processing_count",
+                "paper_completed_count",
+                "paper_failed_count"
+        };
+        for (String key : countKeys) {
+            result.put(key, asLong(result.get(key)));
+        }
+        result.put("paper_avg_score", asBigDecimal(result.get("paper_avg_score")).setScale(1, RoundingMode.HALF_UP));
+    }
+
+    private long asLong(Object value) {
+        if (value == null) {
+            return 0L;
+        }
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        try {
+            return Long.parseLong(value.toString());
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
+    private BigDecimal asBigDecimal(Object value) {
+        if (value == null) {
+            return BigDecimal.ZERO;
+        }
+        if (value instanceof BigDecimal decimal) {
+            return decimal;
+        }
+        if (value instanceof Number number) {
+            return BigDecimal.valueOf(number.doubleValue());
+        }
+        try {
+            return new BigDecimal(value.toString());
+        } catch (NumberFormatException e) {
+            return BigDecimal.ZERO;
+        }
     }
 
     /**

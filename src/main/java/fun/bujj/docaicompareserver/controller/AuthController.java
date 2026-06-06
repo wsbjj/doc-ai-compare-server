@@ -3,6 +3,7 @@ package fun.bujj.docaicompareserver.controller;
 import cn.dev33.satoken.stp.StpUtil;
 import fun.bujj.docaicompareserver.common.Result;
 import fun.bujj.docaicompareserver.config.CasProperties;
+import fun.bujj.docaicompareserver.service.AdminAccessService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -28,6 +29,7 @@ import java.util.Map;
 public class AuthController {
 
     private final CasProperties casProperties;
+    private final AdminAccessService adminAccessService;
 
     /**
      * 前端地址，用于登录/退出后跳转，例如：http://192.168.4.196:5001/login
@@ -49,6 +51,7 @@ public class AuthController {
 
         if (StpUtil.isLogin()) {
             data.put("loggedIn", true);
+            data.put("isAdmin", adminAccessService.isCurrentUserAdmin());
             Map<String, Object> user = new HashMap<>();
 
             // Sa-Token 登录标识（你当前场景里 cas:user 就是学号）
@@ -77,6 +80,7 @@ public class AuthController {
                 + casProperties.getLoginPath()
                 + "?service=" + service;
         data.put("loggedIn", false);
+        data.put("isAdmin", false);
         data.put("casLoginUrl", casLoginUrl);
 
         // 未登录也返回身份字段预览，方便前端测试“老师字段到底用 name 还是 id”

@@ -5,12 +5,18 @@ import fun.bujj.docaicompareserver.config.properties.AppRedisProperties;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.data.redis.core.Cursor;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 import java.util.ArrayList;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -104,6 +110,33 @@ public class ParentDocumentStore {
      * @param parentIndex 父文档块索引
      * @return Redis key 字符串
      */
+    public long deleteParentChunksByDocId(String docId) {
+        if (!StringUtils.hasText(docId)) {
+            return 0L;
+        }
+        String prefix = normalizePrefix(appRedisProperties.getKeyPrefix());
+        String normalizedDocId = docId.trim();
+        List<String> patterns = List.of(
+                prefix + PARENT_SEGMENT + normalizedDocId + ":*",
+                prefix + PARENT_SEGMENT + "*:" + normalizedDocId + ":*"
+        );
+        Set<String> keys = new LinkedHashSet<>();
+        for (String pattern : patterns) {
+            Set<String> matched = scanKeys(pattern);
+            if (matched != null) {
+                keys.addAll(matched);
+            }
+        }
+        if (keys.isEmpty()) {
+            log.debug("No parent document chunks found for docId={}", normalizedDocId);
+            return 0L;
+        }
+        Long deleted = stringRedisTemplate.delete(keys);
+        long count = deleted == null ? 0L : deleted;
+        log.debug("Deleted {} parent document chunks for docId={}", count, normalizedDocId);
+        return count;
+    }
+
     public String buildKey(String docId, int parentIndex) {
         String prefix = normalizePrefix(appRedisProperties.getKeyPrefix());
         StringBuilder sb = new StringBuilder();
@@ -139,5 +172,21 @@ public class ParentDocumentStore {
                 .replace(' ', '_')
                 .replace('/', '_')
                 .replace('\\', '_');
+    }
+
+    private Set<String> scanKeys(String pattern) {
+        return stringRedisTemplate.execute((RedisCallback<Set<String>>) connection -> {
+            Set<String> keys = new LinkedHashSet<>();
+            ScanOptions options = ScanOptions.scanOptions()
+                    .match(pattern)
+                    .count(1000)
+                    .build();
+            try (Cursor<byte[]> cursor = connection.keyCommands().scan(options)) {
+                while (cursor.hasNext()) {
+                    keys.add(new String(cursor.next(), StandardCharsets.UTF_8));
+                }
+            }
+            return keys;
+        });
     }
 }

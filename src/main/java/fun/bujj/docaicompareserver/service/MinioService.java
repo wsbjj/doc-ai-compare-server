@@ -146,8 +146,7 @@ public class MinioService {
                             .build());
             return true;
         } catch (ErrorResponseException e) {
-            String code = e.errorResponse() != null ? e.errorResponse().code() : "";
-            if ("NoSuchKey".equals(code) || "NotFound".equals(code)) {
+            if (isObjectMissingError(e)) {
                 return false;
             }
             throw e;
@@ -171,6 +170,29 @@ public class MinioService {
                         .bucket(bucketName)
                         .object(objectName)
                         .build());
+    }
+
+    public boolean deleteObjectIfExists(String objectName) throws Exception {
+        if (!StringUtils.hasText(objectName)) {
+            return false;
+        }
+        String normalizedObjectName = objectName.trim();
+        try {
+            statObject(normalizedObjectName);
+        } catch (ErrorResponseException e) {
+            if (isObjectMissingError(e)) {
+                log.debug("MinIO object already missing, skip delete: {}", normalizedObjectName);
+                return false;
+            }
+            throw e;
+        }
+        minioClient.removeObject(
+                RemoveObjectArgs.builder()
+                        .bucket(bucketName)
+                        .object(normalizedObjectName)
+                        .build());
+        log.info("MinIO object deleted: {}", normalizedObjectName);
+        return true;
     }
 
     public ResponseEntity<StreamingResponseBody> streamObject(String objectName, String fileName, boolean inline) throws Exception {
@@ -242,6 +264,16 @@ public class MinioService {
         }
         String guessed = URLConnection.guessContentTypeFromName(fileName);
         return StringUtils.hasText(guessed) ? guessed : MediaType.APPLICATION_OCTET_STREAM_VALUE;
+    }
+
+    static boolean isObjectMissingError(Exception e) {
+        if (!(e instanceof ErrorResponseException errorResponseException)) {
+            return false;
+        }
+        String code = errorResponseException.errorResponse() != null
+                ? errorResponseException.errorResponse().code()
+                : "";
+        return "NoSuchKey".equals(code) || "NotFound".equals(code);
     }
 
     private static MediaType parseMediaType(String contentType) {
