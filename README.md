@@ -296,9 +296,10 @@ curl -X GET "http://localhost:8082/api/knowledge/search?query=付款条款&topK=
 | file_hash | VARCHAR(32) | MD5 哈希值 |
 | storage_path | VARCHAR(500) | MinIO 存储路径 |
 | chunk_count | INTEGER | 切片数量 |
+| status | VARCHAR(32) | 处理状态（PROCESSING/READY/FAILED） |
 | create_time | TIMESTAMP | 创建时间 |
 
-**建表SQL**:
+**建表SQL**：完整结构已统一到 `src/main/resources/database-schema.sql`。首次部署或补齐缺失表时，优先执行该脚本。
 ```sql
 CREATE TABLE doc_file_record (
     id VARCHAR(36) PRIMARY KEY,
@@ -307,11 +308,12 @@ CREATE TABLE doc_file_record (
     file_hash VARCHAR(32) NOT NULL,
     storage_path VARCHAR(500) NOT NULL,
     chunk_count INTEGER DEFAULT 0,
+    status VARCHAR(32) NOT NULL DEFAULT 'READY',
     create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_file_hash ON doc_file_record(file_hash);
-CREATE INDEX idx_create_time ON doc_file_record(create_time);
+CREATE INDEX idx_doc_file_record_file_hash ON doc_file_record(file_hash);
+CREATE INDEX idx_doc_file_record_create_time ON doc_file_record(create_time);
 ```
 
 ### 表: `doc_compare_log` (对比记录表)
@@ -333,7 +335,7 @@ CREATE INDEX idx_create_time ON doc_file_record(create_time);
 | report_pdf_object | VARCHAR | MinIO 对象键（对比报告 PDF）；为空表示未生成或失败 |
 | create_time | TIMESTAMP | 创建时间 |
 
-**建表SQL**（若库表为早期版本，按需执行仓库内 `src/main/resources/sql/` 下的增量 SQL，例如 `doc_compare_log_report_pdf_object.sql`）:
+**建表SQL**：完整结构已统一到 `src/main/resources/database-schema.sql`。首次部署或补齐缺失表时，优先执行该脚本；旧的零散增量 SQL 已合并移除。
 ```sql
 CREATE TABLE doc_compare_log (
     id BIGSERIAL PRIMARY KEY,
@@ -364,14 +366,19 @@ CREATE INDEX idx_risk_level ON doc_compare_log(risk_level);
 
 ```sql
 -- Spring AI 自动创建，结构如下：
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS hstore;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
 CREATE TABLE vector_store (
-    id VARCHAR(36) PRIMARY KEY,
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
     content TEXT,
-    metadata JSONB,
+    metadata JSON,
     embedding VECTOR(1024)
 );
 
-CREATE INDEX ON vector_store USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX IF NOT EXISTS spring_ai_vector_index
+    ON vector_store USING HNSW (embedding vector_cosine_ops);
 ```
 
 ---
@@ -383,24 +390,24 @@ CREATE INDEX ON vector_store USING hnsw (embedding vector_cosine_ops);
 ```properties
 # ==================== 应用配置 ====================
 spring.application.name=doc-ai-compare-server
-server.port=8082
+server.port=${SERVER_PORT:8080}
 
 # ==================== AI 模型配置 ====================
 # OpenAI 兼容 API 配置
 spring.ai.openai.base-url=https://mdapi.hstc.edu.cn
-spring.ai.openai.api-key=${OPENAI_API_KEY:your-api-key}
+spring.ai.openai.api-key=${OPENAI_API_KEY:}
 
-# 对话模型配置 (DeepSeek-V3.2)
-spring.ai.openai.chat.options.model=deepseek-ai/DeepSeek-V3.2
+# 对话模型配置
+spring.ai.openai.chat.options.model=Qwen Flash
 spring.ai.openai.chat.options.temperature=0.7
 
 # 向量模型配置 (Qwen3-Embedding)
-spring.ai.openai.embedding.options.model=Qwen/Qwen3-Embedding-0.6B
+spring.ai.openai.embedding.options.model=Qwen3-Embedding-0.6B
 
 # ==================== PostgreSQL 数据源 ====================
-spring.datasource.url=jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:doc_ai_db}
+spring.datasource.url=${SPRING_DATASOURCE_URL:jdbc:postgresql://192.168.4.206:5432/doc_ai_db}
 spring.datasource.username=${DB_USERNAME:postgres}
-spring.datasource.password=${DB_PASSWORD:password}
+spring.datasource.password=${DB_PASSWORD:}
 spring.datasource.driver-class-name=org.postgresql.Driver
 
 # HikariCP 连接池配置
@@ -416,16 +423,16 @@ spring.ai.vectorstore.pgvector.distance-type=COSINE_DISTANCE
 spring.ai.vectorstore.pgvector.initialize-schema=true
 
 # ==================== Redis 配置 ====================
-spring.data.redis.host=${REDIS_HOST:localhost}
-spring.data.redis.port=${REDIS_PORT:6379}
+spring.data.redis.host=${SPRING_DATA_REDIS_HOST:192.168.4.206}
+spring.data.redis.port=${SPRING_DATA_REDIS_PORT:6379}
 spring.data.redis.password=${REDIS_PASSWORD:}
 spring.data.redis.database=0
 
 # ==================== MinIO 配置 ====================
-minio.endpoint=${MINIO_ENDPOINT:http://localhost:9000}
-minio.access-key=${MINIO_ACCESS_KEY:minioadmin}
-minio.secret-key=${MINIO_SECRET_KEY:minioadmin}
-minio.bucket-name=${MINIO_BUCKET:doc-files}
+minio.endpoint=${MINIO_ENDPOINT:http://192.168.4.206:9000}
+minio.access-key=${MINIO_ACCESS_KEY:}
+minio.secret-key=${MINIO_SECRET_KEY:}
+minio.bucket-name=doc-files
 
 # ==================== 文件上传配置 ====================
 spring.servlet.multipart.max-file-size=50MB
