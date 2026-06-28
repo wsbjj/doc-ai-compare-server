@@ -45,6 +45,19 @@ public class SsoController {
 
     @GetMapping("/login")
     public ResponseEntity<Void> casLogin(@RequestParam(required = false) String ticket) {
+        if (casProperties.isSkipEnabled()) {
+            String loginId = casProperties.getEffectiveSkipLoginId();
+            StpUtil.login(loginId);
+            return redirectHome(
+                    casProperties.getEffectiveSkipRealName(),
+                    loginId,
+                    casProperties.getSkipAvatar(),
+                    casProperties.getSkipIdentityTypeId(),
+                    casProperties.getSkipIdentityTypeCode(),
+                    casProperties.getSkipIdentityTypeName()
+            );
+        }
+
         if (ticket == null || ticket.isBlank()) {
             log.warn("CAS 回调缺少 ticket 参数");
             // 没有 ticket 时，直接跳回 /auth/me 让前端重新走登录流程

@@ -40,4 +40,39 @@ class AuthControllerAdminFlagTest {
             assertTrue((Boolean) result.getData().get("isAdmin"));
         }
     }
+
+    @Test
+    void meReturnsLoggedInDevUserWhenCasSkipEnabled() {
+        CasProperties casProperties = new CasProperties();
+        casProperties.setServerUrl("https://cas.example.edu/cas");
+        casProperties.setLoginPath("/login");
+        casProperties.setServiceUrl("http://app.example/api/sso/login");
+        casProperties.setSkipEnabled(true);
+        casProperties.setSkipLoginId("dev-user");
+        casProperties.setSkipRealName("Dev User");
+
+        AdminAccessService adminAccessService = mock(AdminAccessService.class);
+        when(adminAccessService.isCurrentUserAdmin()).thenReturn(false);
+        AuthController controller = new AuthController(casProperties, adminAccessService);
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        when(request.getCookies()).thenReturn(null);
+
+        try (MockedStatic<StpUtil> stp = mockStatic(StpUtil.class)) {
+            stp.when(StpUtil::isLogin).thenReturn(false);
+
+            Result<Map<String, Object>> result = controller.me(request);
+
+            assertEquals(200, result.getCode());
+            assertTrue((Boolean) result.getData().get("loggedIn"));
+            assertEquals(false, result.getData().get("isAdmin"));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> user = (Map<String, Object>) result.getData().get("user");
+            assertEquals("dev-user", user.get("id"));
+            assertEquals("dev-user", user.get("username"));
+            assertEquals("Dev User", user.get("name"));
+            assertEquals("dev-user", user.get("studentNo"));
+            assertEquals(false, result.getData().containsKey("casLoginUrl"));
+            stp.verify(() -> StpUtil.login("dev-user"));
+        }
+    }
 }

@@ -7,6 +7,8 @@ import org.springframework.stereotype.Component;
 @ConfigurationProperties(prefix = "cas")
 public class CasProperties {
 
+    private static final String DEFAULT_SKIP_LOGIN_ID = "cas-skip-user";
+
     /**
      * CAS 服务器基础地址，例如：https://hscas.hstc.edu.cn/cas
      */
@@ -36,6 +38,30 @@ public class CasProperties {
      * 在线状态检测路径，例如：/login/userOnlineDetect
      */
     private String userOnlineDetectPath = "/login/userOnlineDetect";
+
+    /**
+     * 本地开发/内网调试开关：开启后跳过 CAS，直接使用下面的本地登录身份。
+     * 生产环境保持 false。
+     */
+    private boolean skipEnabled = false;
+
+    /**
+     * CAS 跳过模式下写入 Sa-Token 的 loginId。
+     */
+    private String skipLoginId = DEFAULT_SKIP_LOGIN_ID;
+
+    /**
+     * CAS 跳过模式下返回给前端展示的姓名。
+     */
+    private String skipRealName = "LocalDev";
+
+    private String skipAvatar = "";
+
+    private String skipIdentityTypeId = "";
+
+    private String skipIdentityTypeCode = "T01";
+
+    private String skipIdentityTypeName = "CAS_SKIP";
 
     public String getServerUrl() {
         return serverUrl;
@@ -83,6 +109,74 @@ public class CasProperties {
 
     public void setUserOnlineDetectPath(String userOnlineDetectPath) {
         this.userOnlineDetectPath = userOnlineDetectPath;
+    }
+
+    public boolean isSkipEnabled() {
+        return skipEnabled;
+    }
+
+    public void setSkipEnabled(boolean skipEnabled) {
+        this.skipEnabled = skipEnabled;
+    }
+
+    public String getSkipLoginId() {
+        return skipLoginId;
+    }
+
+    public void setSkipLoginId(String skipLoginId) {
+        this.skipLoginId = skipLoginId;
+    }
+
+    public String getSkipRealName() {
+        return skipRealName;
+    }
+
+    public void setSkipRealName(String skipRealName) {
+        this.skipRealName = skipRealName;
+    }
+
+    public String getSkipAvatar() {
+        return skipAvatar;
+    }
+
+    public void setSkipAvatar(String skipAvatar) {
+        this.skipAvatar = skipAvatar;
+    }
+
+    public String getSkipIdentityTypeId() {
+        return skipIdentityTypeId;
+    }
+
+    public void setSkipIdentityTypeId(String skipIdentityTypeId) {
+        this.skipIdentityTypeId = skipIdentityTypeId;
+    }
+
+    public String getSkipIdentityTypeCode() {
+        return skipIdentityTypeCode;
+    }
+
+    public void setSkipIdentityTypeCode(String skipIdentityTypeCode) {
+        this.skipIdentityTypeCode = skipIdentityTypeCode;
+    }
+
+    public String getSkipIdentityTypeName() {
+        return skipIdentityTypeName;
+    }
+
+    public void setSkipIdentityTypeName(String skipIdentityTypeName) {
+        this.skipIdentityTypeName = skipIdentityTypeName;
+    }
+
+    public String getEffectiveSkipLoginId() {
+        return hasText(skipLoginId) ? skipLoginId.trim() : DEFAULT_SKIP_LOGIN_ID;
+    }
+
+    public String getEffectiveSkipRealName() {
+        return hasText(skipRealName) ? skipRealName.trim() : getEffectiveSkipLoginId();
+    }
+
+    private boolean hasText(String value) {
+        return value != null && !value.trim().isEmpty();
     }
 }
 

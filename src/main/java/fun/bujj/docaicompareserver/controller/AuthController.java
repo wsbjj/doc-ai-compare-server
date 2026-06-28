@@ -41,6 +41,10 @@ public class AuthController {
     public Result<Map<String, Object>> me(HttpServletRequest request) {
         Map<String, Object> data = new HashMap<>();
 
+        if (casProperties.isSkipEnabled()) {
+            return Result.success(buildSkipLoginData());
+        }
+
         // 从 CAS 回调阶段写入的 cookie 里透传身份类型字段（用于前端测试 teacher/type_name/type_id）
         String realName = getCookieValue(request, "cas_realName");
         String studentNo = getCookieValue(request, "cas_studentNo");
@@ -103,6 +107,10 @@ public class AuthController {
      */
     @PostMapping("/login")
     public Result<Map<String, Object>> login() {
+        if (casProperties.isSkipEnabled()) {
+            return Result.success(buildSkipLoginData());
+        }
+
         Map<String, Object> data = new HashMap<>();
         String service = URLEncoder.encode(casProperties.getServiceUrl(), StandardCharsets.UTF_8);
         String casLoginUrl = casProperties.getServerUrl()
@@ -144,6 +152,40 @@ public class AuthController {
             }
         }
         return null;
+    }
+
+    private Map<String, Object> buildSkipLoginData() {
+        String loginId = casProperties.getEffectiveSkipLoginId();
+        if (!StpUtil.isLogin()) {
+            StpUtil.login(loginId);
+        } else {
+            Object currentLoginId = StpUtil.getLoginId();
+            if (currentLoginId == null || !loginId.equals(currentLoginId.toString())) {
+                StpUtil.logout();
+                StpUtil.login(loginId);
+            }
+        }
+
+        Map<String, Object> data = new HashMap<>();
+        data.put("loggedIn", true);
+        data.put("isAdmin", adminAccessService.isCurrentUserAdmin());
+
+        Map<String, Object> user = new HashMap<>();
+        user.put("username", loginId);
+        user.put("id", loginId);
+        user.put("name", casProperties.getEffectiveSkipRealName());
+        user.put("studentNo", loginId);
+        user.put("avatar", blankToEmpty(casProperties.getSkipAvatar()));
+        user.put("typeId", blankToEmpty(casProperties.getSkipIdentityTypeId()));
+        user.put("typeCode", blankToEmpty(casProperties.getSkipIdentityTypeCode()));
+        user.put("typeName", blankToEmpty(casProperties.getSkipIdentityTypeName()));
+        data.put("user", user);
+        data.put("casSkipped", true);
+        return data;
+    }
+
+    private String blankToEmpty(String value) {
+        return value == null ? "" : value;
     }
 }
 
